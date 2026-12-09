@@ -667,6 +667,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     base_db::tr!("`{name}` 不是外层类", "`{name}` is not an enclosing class"),
                     DiagnosticCode::NotEnclosingClass,
                 ),
+                InferDiagnosticKind::InstanceofTypeParam { ty } => (
+                    base_db::tr!(
+                        "`instanceof` 后面需要具体类型，不能是类型变量 `{ty}`",
+                        "Unexpected type for `instanceof`: type variable `{ty}`"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
             };
             out.push(Diagnostic {
                 range: diag.range,
@@ -5318,6 +5325,61 @@ class Main<E> {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(unchecked, ["raw", "add", "List<String>", "T"], "{diags:?}");
+    }
+
+    /// #276：`instanceof` / 强制转换的测试类型是参数化类型时，不变位置上的类型实参确定
+    /// 对不上要报（`List<String>` 不能转成 `List<Integer>`）。通配符、原始类型和相容的
+    /// 实参照旧接受；普通引用类型的不兼容也照旧报。
+    #[test]
+    fn instanceof_rejects_incompatible_type_arguments() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+class Main {
+    void f(List<String> strings, List<Integer> integers) {
+        boolean a = strings instanceof List<Integer>;
+        boolean b = strings instanceof List<String>;
+        boolean c = strings instanceof List<?>;
+        boolean d = strings instanceof List;
+        boolean e = integers instanceof List<? extends Number>;
+        boolean g = "s" instanceof Integer;
+        System.out.println("" + a + b + c + d + e + g);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["strings", "\"s\""], "{diags:?}");
+    }
+
+    /// #276：`x instanceof T`（T 是类型变量）报在类型上，但操作数本身就是 T（或 T 的
+    /// 子类型变量）时 javac 是接受的；上界 `Number` 和 `Object` 作为测试类型也合法。
+    #[test]
+    fn instanceof_rejects_a_type_variable_tested_type() {
+        let diags = check(
+            r#"
+class Main<T extends Number> {
+    boolean f(T t, Object o) {
+        boolean a = t instanceof T;
+        boolean b = t instanceof Object;
+        boolean c = t instanceof Number;
+        boolean d = o instanceof T;
+        return a || b || c || d;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["T"], "{diags:?}");
     }
 
     #[test]
