@@ -938,6 +938,28 @@ impl DefiniteAssignment<'_> {
                 };
                 self.assigned = state || finally_state;
             }
+            SyntaxKind::ASSERT_STMT => {
+                // 断言可以被禁用，条件和消息可能根本不求值：里面的读取照常检查，
+                // 但赋值不能让变量在之后算作已赋值（JLS §16.2.2）
+                let entry = self.assigned;
+                if let Some(assert_stmt) = ast::AssertStmt::cast(node.clone()) {
+                    let condition = assert_stmt.condition();
+                    if let Some(condition) = condition.clone() {
+                        self.expr(condition.syntax());
+                    }
+                    // 条件恒为真时消息不可达
+                    if !is_constant_true(condition, self.bool_constants) {
+                        if let Some(message) = assert_stmt.message() {
+                            self.expr(message.syntax());
+                        }
+                    }
+                } else {
+                    for child in node.children() {
+                        self.expr(&child);
+                    }
+                }
+                self.assigned = entry;
+            }
             // 局部类里的代码有自己的规则，不进去
             SyntaxKind::CLASS_DECL
             | SyntaxKind::INTERFACE_DECL

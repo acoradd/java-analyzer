@@ -4614,6 +4614,57 @@ class Main {
         );
     }
 
+    /// 断言可以被禁用，条件和消息里的赋值不能让局部变量在之后算作已赋值（#290）。
+    /// 断言里的读取照常报，并且和 javac 一样，条件里报过之后后面的读取还会再报。
+    #[test]
+    fn assert_assignments_do_not_count_for_definite_assignment() {
+        let diags = check(
+            r#"
+class Main {
+    void condition() {
+        int x;
+        assert (x = 1) > 0;
+        int y = x;
+    }
+
+    void message() {
+        int m;
+        assert false : (m = 1);
+        int n = m;
+    }
+
+    void readInside() {
+        int r;
+        assert r > 0;
+        int s = r;
+    }
+
+    void clean(int n) {
+        int x;
+        x = 0;
+        assert x > 0 : "message";
+        assert (x = n) > 0;
+        int y = x;
+        y = 1;
+        System.out.println(y);
+    }
+
+    void unreachableMessage() {
+        int t;
+        assert true : t;
+    }
+}
+"#,
+        );
+        let uninit: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 条件、消息之后的读取都还报；断言里的赋值不算数。`assert true : t` 的消息不可达
+        assert_eq!(uninit, ["x", "m", "r", "r"], "{diags:?}");
+    }
+
     #[test]
     fn reports_unhandled_checked_exceptions() {
         let diags = check(
@@ -4976,6 +5027,79 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(assigns, ["f", "f"], "{diags:?}");
+    }
+
+    /// 断言里的赋值不算数（#290）：之后重复赋值照报，只靠断言赋值的构造器仍算没初始化；
+    /// 消息只在条件为假时求值并抛出，之后的状态按“断言没执行”算。
+    #[test]
+    fn assert_assignments_do_not_count_for_blank_finals() {
+        let diags = check(
+            r#"
+class Main {
+    static class Ctor {
+        final int f;
+        Ctor() {
+            assert (f = 1) > 0;
+            f = 2;
+        }
+    }
+
+    static class OnlyAssert {
+        final int g;
+        OnlyAssert() {
+            assert (g = 1) > 0;
+        }
+    }
+
+    static class Message {
+        final int h;
+        Message() {
+            assert false : (h = 1);
+            h = 2;
+        }
+    }
+
+    static class AssignedThenMessage {
+        final int i;
+        AssignedThenMessage() {
+            i = 1;
+            assert false : (i = 2);
+        }
+    }
+
+    static class ConstantTrueMessage {
+        final int j;
+        ConstantTrueMessage() {
+            j = 1;
+            assert true : (j = 2);
+        }
+    }
+
+    static class Clean {
+        final int k;
+        Clean() {
+            k = 1;
+            assert k > 0 : "message";
+        }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 条件里的赋值之后可能已经赋值（f = 2 重复）；消息里的赋值之后状态按没执行算
+        // （h = 2 合法），但消息本身在已赋值时也查（i = 2 重复）
+        assert_eq!(assigns, ["f", "i"], "{diags:?}");
+        let uninitialized: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 只有断言赋值的构造器：范围落在构造器块的 `}`
+        assert_eq!(uninitialized, ["}"], "{diags:?}");
     }
 
     /// 数组的 `length` 是隐含的 final 成员：赋值、复合赋值、自增、自减都报
