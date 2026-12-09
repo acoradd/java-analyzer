@@ -5518,6 +5518,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         misplaced_returns(&node, out);
         misplaced_constructor_calls(&node, out);
         not_a_statement(&node, out);
+        crate::lambda_rules::lambda_rules(db, file, &node, out);
         crate::switch_rules::switch_rules(db, file, &node, out);
         duplicate_case_labels(&node, out);
         duplicate_labels(&node, out);

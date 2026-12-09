@@ -37,6 +37,7 @@ mod flow;
 mod ignored_results;
 mod inspections;
 mod jumps;
+mod lambda_rules;
 mod lambdas;
 mod language_level;
 mod loops;
@@ -222,6 +223,8 @@ pub enum DiagnosticCode {
     DuplicateCondition,
     /// 注解的 `@Target` 不允许用在这种声明上
     AnnotationNotApplicable,
+    /// lambda 写在了没有目标类型的位置（运算符的操作数、调用的接收者等）
+    MisplacedLambda,
     /// 未经检查的转换、调用和强制转换（javac 的 `-Xlint:unchecked`）
     Unchecked,
     /// 继承关系成环（`class A extends B`，而 `B extends A`）
@@ -360,6 +363,7 @@ impl DiagnosticCode {
             DiagnosticCode::DuplicateBranches => "duplicate-branches",
             DiagnosticCode::DuplicateCondition => "duplicate-condition",
             DiagnosticCode::AnnotationNotApplicable => "annotation-not-applicable",
+            DiagnosticCode::MisplacedLambda => "misplaced-lambda",
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
             DiagnosticCode::IntegerLiteralOutOfRange => "integer-literal-out-of-range",
@@ -5399,6 +5403,32 @@ class Main {
             ],
             "{found:?}"
         );
+    }
+
+    /// lambda 写在没有目标类型的位置（运算符的操作数、调用的接收者）报；赋值、实参、返回值、
+    /// 类型转换里的 lambda 不报。
+    #[test]
+    fn misplaced_lambdas() {
+        let diags = check(
+            r#"
+class Main {
+    void f(Runnable r) {
+        int n = 1 + (() -> 1);
+        String s = (() -> "") .toString();
+        Runnable ok = () -> {};
+        f(() -> {});
+        Object o = (Runnable) () -> {};
+        yield(() -> {}).run();
+    }
+    Runnable yield(Runnable r) { return r; }
+}
+"#,
+        );
+        let found = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::MisplacedLambda)
+            .count();
+        assert_eq!(found, 2, "{diags:?}");
     }
 
     #[test]
