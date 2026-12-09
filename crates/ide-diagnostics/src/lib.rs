@@ -4672,6 +4672,85 @@ class Main {
         assert_eq!(uninit, ["x", "m", "r", "r"], "{diags:?}");
     }
 
+    /// `||` / `&&` 的右边和 `?:` 的分支都可能不执行：那里的赋值不算确定赋值。
+    /// 左边一定执行；`if` 条件为 true / false 时的状态分别跟踪，
+    /// 所以 `b && (x = 1) > 0` 的 then 分支里 `x` 仍然一定已赋值。
+    #[test]
+    fn short_circuit_assignments_are_maybe_executed() {
+        let diags = check(
+            r#"
+class Main {
+    static boolean flag = true;
+
+    int repro() {
+        int a;
+        if (flag || (a = 1) > 0) { }
+        int x = a;
+        int b;
+        if (flag && (b = 1) > 0) { }
+        int y = b;
+        int c;
+        int z = flag ? (c = 1) : 2;
+        int w = c;
+        int d;
+        int v = flag ? 2 : (d = 1);
+        int u = d;
+        return x + y + w + u + z + v;
+    }
+
+    int clean(boolean b) {
+        int a;
+        if ((a = 1) > 0 || b) { }
+        int x = a;
+        int c;
+        if ((c = 1) > 0 && b) { }
+        int y = c;
+        int d;
+        int z = b ? (d = 1) : (d = 2);
+        int w = d;
+        int e = 0;
+        e = 3;
+        int v = e;
+        return x + y + w + v + z;
+    }
+
+    int conditions(boolean b) {
+        int a;
+        if (b && (a = 1) > 0) { int x = a; }
+        int c;
+        if (b || (c = 1) > 0) { } else { int y = c; }
+        int d;
+        while (b || (d = 1) > 0) { }
+        int z = d;
+        int e;
+        do { } while (b || (e = 1) > 0);
+        int w = e;
+        return z + w;
+    }
+
+    int constants() {
+        int a;
+        if (true || (a = 1) > 0) { }
+        int x = a;
+        int b;
+        if (false || (b = 1) > 0) { }
+        int y = b;
+        int c;
+        int z = false ? (c = 1) : 2;
+        int w = c;
+        return x + y + w + z;
+    }
+}
+"#,
+        );
+        let uninit: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(uninit, ["a", "b", "c", "d", "a", "c"], "{diags:?}");
+    }
+
     #[test]
     fn reports_unhandled_checked_exceptions() {
         let diags = check(
@@ -5107,6 +5186,73 @@ class Main {
             .collect();
         // 只有断言赋值的构造器：范围落在构造器块的 `}`
         assert_eq!(uninitialized, ["}"], "{diags:?}");
+    }
+
+    /// blank final 的确定赋值和重复赋值也要按短路语义：右边可能不执行。
+    #[test]
+    fn short_circuit_assignments_in_blank_finals() {
+        let diags = check(
+            r#"
+class Main {
+    static class UnassignedAfterOr {
+        final int f;
+        UnassignedAfterOr(boolean b) {
+            if (b || (f = 1) > 0) { }
+        }
+    }
+
+    static class AssignedOnLeft {
+        final int f;
+        AssignedOnLeft(boolean b) {
+            if ((f = 1) > 0 || b) { }
+        }
+    }
+
+    static class AssignedInBothBranches {
+        final int f;
+        AssignedInBothBranches(boolean b) {
+            int y = b ? (f = 1) : (f = 2);
+        }
+    }
+
+    void twiceAfterOr(boolean b) {
+        final int f;
+        if (b || (f = 1) > 0) { }
+        f = 2;
+    }
+
+    void twiceAfterConditional(boolean b) {
+        final int f;
+        int y = b ? (f = 1) : 2;
+        f = 2;
+    }
+
+    void readAfterOr(boolean b) {
+        final int f;
+        if (b || (f = 1) > 0) { }
+        System.out.println(f);
+    }
+}
+"#,
+        );
+        let uninit_fields: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(uninit_fields, ["}"], "{diags:?}");
+        let uninit: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(uninit, ["f"], "{diags:?}");
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["f", "f"], "{diags:?}");
     }
 
     /// 数组的 `length` 是隐含的 final 成员：赋值、复合赋值、自增、自减都报
