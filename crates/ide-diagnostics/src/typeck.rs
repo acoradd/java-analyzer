@@ -20,10 +20,10 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_subtype,
-    lower_modifiers, method_sig, type_param_bounds, BodyId, ClassId, ClassKind, Definition,
-    GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
-    Subst, Ty, Visibility, Wildcard,
+    all_super_tys, class_data, class_header, is_accessible, is_accessible_via,
+    is_constructor_accessible, is_subtype, lower_modifiers, method_sig, type_param_bounds, BodyId,
+    ClassId, ClassKind, Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name,
+    PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -1601,6 +1601,122 @@ fn multicatch_subclass_checks(
             break;
         }
     }
+}
+
+/// `new C(..)` 选中的构造器访问不到：private、包外访问包私有构造器，以及包外访问
+/// protected 构造器（JLS 6.6.2.2：只有声明匿名类的实例创建表达式例外）。
+fn constructor_access(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    for new in node.descendants().filter_map(ast::NewExpr::cast) {
+        let Some(ast::Type::ClassType(ty)) = new.ty() else {
+            continue;
+        };
+        let Some(name) = ty.name_ref() else {
+            continue;
+        };
+        let name_range = name.syntax().text_range();
+        let Some(Resolution::Method(ctor)) = result.resolution(name_range) else {
+            continue;
+        };
+        let Some((flags, true)) = method_flags(db, *ctor) else {
+            continue;
+        };
+        let Some(header) = class_header(db, ctor.class) else {
+            continue;
+        };
+        // Lombok 生成的构造器不在这里判断
+        if uses_lombok(db, ctor.class) {
+            continue;
+        }
+        let Some(args) = new.arg_list() else {
+            continue;
+        };
+        if !constructor_selection_is_certain(db, result, &args, *ctor) {
+            continue;
+        }
+        // 实参不适用时 javac 报的是 "no suitable constructor"，不是访问错误
+        if result.diagnostics().iter().any(|diag| {
+            matches!(diag.kind, hir::InferDiagnosticKind::ArgumentMismatch { .. })
+                && (diag.range == name_range || diag.range == args.syntax().text_range())
+        }) {
+            continue;
+        }
+        let Some(from) = class_at(sema, file, new.syntax()) else {
+            continue;
+        };
+        // JLS 6.6.2.2：声明匿名类的实例创建表达式可以访问包外的 protected 构造器
+        let via_subclass = new.body().is_some();
+        if enclosing_classes(db, sema, file, new.syntax(), from)
+            .into_iter()
+            .any(|class| is_constructor_accessible(db, flags, ctor.class, class, via_subclass))
+        {
+            continue;
+        }
+        let owner = header.name.to_string();
+        let message = match flags.visibility() {
+            Visibility::Private => base_db::tr!(
+                "`{owner}()` 是 `{owner}` 的私有构造器，这里不能访问",
+                "`{owner}()` has private access in `{owner}`"
+            ),
+            Visibility::Package => base_db::tr!(
+                "`{owner}()` 在 `{owner}` 中不是 public 的，不能在包外访问",
+                "`{owner}()` is not public in `{owner}`; cannot be accessed from outside package"
+            ),
+            Visibility::Protected => base_db::tr!(
+                "`{owner}()` 是 `{owner}` 的 protected 构造器，这里不能访问",
+                "`{owner}()` has protected access in `{owner}`"
+            ),
+            Visibility::Public => continue,
+        };
+        out.push(error(
+            name_range,
+            DiagnosticCode::InaccessibleMember,
+            message,
+        ));
+    }
+}
+
+/// `new` 的构造器选择是确定的：实参类型都已知、个数和形参相同、实参都能赋给形参，按个数
+/// 能对上的候选只有它。否则重载决议可能选到别的构造器，访问判断不可信。
+fn constructor_selection_is_certain(
+    db: &dyn Db,
+    result: &InferenceResult,
+    args: &ast::ArgList,
+    ctor: MethodId,
+) -> bool {
+    let Some(info) = result.call_info(args.syntax().text_range()) else {
+        return false;
+    };
+    if info.chosen != Some(ctor) {
+        return false;
+    }
+    let arg_exprs: Vec<ast::Expr> = args.args().collect();
+    let sig = method_sig(db, ctor);
+    if arg_exprs.len() != sig.params.len() {
+        return false;
+    }
+    if !arg_exprs.iter().zip(&sig.params).all(|(arg, param)| {
+        result
+            .type_of(arg.syntax().text_range())
+            .is_some_and(|ty| !ty.contains_unknown() && hir::is_assignable(db, ty, param))
+    }) {
+        return false;
+    }
+    let mut fitting = info.candidates.iter().filter(|candidate| {
+        let sig = method_sig(db, candidate.id);
+        if sig.varargs {
+            arg_exprs.len() + 1 >= sig.params.len()
+        } else {
+            sig.params.len() == arg_exprs.len()
+        }
+    });
+    fitting.next().is_some_and(|candidate| candidate.id == ctor) && fitting.next().is_none()
 }
 
 /// `break` / `continue` 不在循环（`break` 也可以在 switch 语句）里，或者标签不存在。
@@ -5674,6 +5790,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         inner_class_instantiation(db, sema, file, &node, &result, out);
         type_qualified_instance_members(db, &node, &result, out);
         abstract_instantiations(db, &node, &result, out);
+        constructor_access(db, sema, file, &node, &result, out);
         misplaced_jumps(&node, out);
         misplaced_returns(&node, out);
         misplaced_constructor_calls(&node, out);

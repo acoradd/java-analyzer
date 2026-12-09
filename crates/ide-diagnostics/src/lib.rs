@@ -5408,6 +5408,121 @@ class Main {
         assert_eq!(unresolved, ["Missing", "Nope"], "{diags:?}");
     }
 
+    /// 构造器访问检查：private 构造器在其他类里、包外 protected 构造器（普通 `new`，
+    /// 不是声明匿名类）都要报；同包、匿名子类、public、外层类里的嵌套类不报。
+    #[test]
+    fn constructor_access_is_checked() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/S.java
+package app.a;
+
+public class S {
+    protected S() { }
+    protected static class N { }
+    protected class I { }
+}
+//- /app/a/Same.java
+package app.a;
+
+class Same {
+    void ok(S s) {
+        new S();
+        new S.N();
+        s.new I();
+    }
+}
+//- /app/b/C.java
+package app.b;
+
+import app.a.S;
+
+public class C extends S {
+    void bad() {
+        new S();
+        new N();
+        new I();
+    }
+
+    void ok() {
+        new S() { };
+        new N() { };
+        new I() { };
+        new C();
+    }
+}
+//- /app/b/D.java
+package app.b;
+
+import app.a.S;
+
+public class D {
+    void okAnonymous() { new S() { }; }
+}
+//- /Q.java
+class A {
+    private A() { }
+
+    static class Nested {
+        A a = new A();
+    }
+}
+
+class B {
+    A a = new A();
+}
+"#,
+        );
+        let inaccessible: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            inaccessible,
+            [
+                ("/app/b/C.java", "S"),
+                ("/app/b/C.java", "N"),
+                ("/app/b/C.java", "I"),
+                ("/Q.java", "A"),
+            ],
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember),
+            "{errors:#?}"
+        );
+    }
+
+    /// 构造器访问错误的文案是双语的，范围落在类名上。
+    #[test]
+    fn constructor_access_messages() {
+        let messages: Vec<String> = check_messages(
+            r#"
+class A {
+    private A() { }
+}
+
+class B {
+    A a = new A();
+}
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let message = &messages[0];
+        assert!(
+            message == "`A()` 是 `A` 的私有构造器，这里不能访问"
+                || message == "`A()` has private access in `A`",
+            "unexpected message: {message}"
+        );
+    }
+
     #[test]
     fn ambiguous_on_demand_type_imports() {
         let errors = errors_in_all_files(
