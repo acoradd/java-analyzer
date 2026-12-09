@@ -4977,6 +4977,55 @@ class Main {
         assert_eq!(assigns, ["t"], "{diags:?}");
     }
 
+    /// `this(...)` 委托之后 blank final 已经（由被委托的构造器）赋过值，再赋值就是重复；
+    /// `super(...)` 和普通赋值不受影响。
+    #[test]
+    fn blank_final_assigned_after_this_delegation() {
+        let diags = check(
+            r#"
+class Main {
+    static class Repro {
+        final int x;
+        Repro() { this(1); x = 2; }
+        Repro(int n) { x = n; }
+    }
+
+    static class SecondAssignment {
+        final int x;
+        SecondAssignment(int n, int m) { this(n); x = m; }
+        SecondAssignment(int n) { x = n; }
+    }
+
+    static class CleanDirect {
+        final int x;
+        CleanDirect(int n) { x = n; }
+    }
+
+    static class CleanDelegated {
+        final int x;
+        CleanDelegated() { this(1); }
+        CleanDelegated(int n) { x = n; }
+    }
+
+    static class Base {
+        Base() {}
+    }
+
+    static class CleanSuper extends Base {
+        final int x;
+        CleanSuper() { super(); x = 1; }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["x", "x"], "{diags:?}");
+    }
+
     #[test]
     fn unchecked_conversions_calls_and_casts() {
         let diags = check(
