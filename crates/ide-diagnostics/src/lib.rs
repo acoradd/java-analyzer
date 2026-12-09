@@ -33,6 +33,7 @@ mod collections;
 mod constructor_rules;
 mod dead_stores;
 mod diamond;
+mod duplicate_class;
 mod empty_blocks;
 mod flow;
 mod ignored_results;
@@ -243,6 +244,8 @@ pub enum DiagnosticCode {
     InvalidSupertype,
     /// `B.this` 的 `B` 不是当前类的词法外层类（JLS 15.8.4）
     NotEnclosingClass,
+    /// 同一个包里（同一个编译单元或同一编译上下文的两个文件）声明了同名的顶层类型
+    DuplicateClass,
 }
 
 impl DiagnosticCode {
@@ -373,6 +376,7 @@ impl DiagnosticCode {
             DiagnosticCode::MulticatchSubclass => "multicatch-subclass",
             DiagnosticCode::InvalidSupertype => "invalid-supertype",
             DiagnosticCode::NotEnclosingClass => "not-enclosing-class",
+            DiagnosticCode::DuplicateClass => "duplicate-class",
         }
     }
 }
@@ -1673,6 +1677,7 @@ fn compute_diagnostics(
         });
         module_info_diagnostics(db, file, &mut res);
         compact_source_diagnostics(db, file, &mut res);
+        duplicate_class::duplicate_class_diagnostics(db, file, &mut res);
         // 残缺的语法树上做流分析只会得到误报
         if config.inspections && syntax_ok {
             res.append(&mut groups.inspections);
@@ -1985,6 +1990,12 @@ fn in_body_tree(db: &dyn Db, body: BodyId, check: fn(&View<'_>, &mut Groups)) ->
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use base_db::{
+        salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,
+        SourceRootKind,
+    };
     use test_fixture::fixture;
 
     use super::*;
@@ -2358,6 +2369,73 @@ class O {
         );
     }
 
+    /// 按路径给 fixture 里的文件指定模块和源码根（没列出的都算模块 0 的 main 源码根），
+    /// 让它们分属不同的 javac 编译上下文。
+    fn assign_modules(fx: &mut test_fixture::Fixture, roots: &[(&str, u32, SourceRootKind)]) {
+        let mut entries = Vec::new();
+        for file in &fx.files {
+            let (module, root) = roots
+                .iter()
+                .find(|(path, _, _)| *path == file.path)
+                .map(|(_, module, root)| (*module, *root))
+                .unwrap_or((0, SourceRootKind::Main));
+            entries.push((
+                file.file_id,
+                FileEntry {
+                    source: file.source,
+                    kind: FileKind::Workspace {
+                        module: Some(ModuleId(module)),
+                        root,
+                    },
+                },
+            ));
+        }
+        let module = |name: &str| ModuleData {
+            name: name.to_owned(),
+            root: std::path::PathBuf::from(format!("/{name}")),
+            source_roots: Vec::new(),
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            transitive_dependencies: false,
+        };
+        let project = ProjectGraph {
+            modules: vec![module("a"), module("b")],
+            ..ProjectGraph::default()
+        };
+        let db = &mut fx.db;
+        let ws = workspace(db);
+        let mut all = (**ws.files(db)).clone();
+        for (file_id, entry) in entries {
+            all.insert(file_id, entry);
+        }
+        ws.set_files(db).to(Arc::new(all));
+        ws.set_project(db).to(Arc::new(project));
+    }
+
+    /// 多文件 fixture 里检查指定路径的那个文件（返回诊断的代码和落在的范围文本）。
+    fn check_path(text: &str, path: &str) -> Vec<(DiagnosticCode, String)> {
+        let fx = fixture(text);
+        let file = fx.file_by_path(path).source;
+        let source: &str = file.text(&fx.db);
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diags,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        diags
+            .into_iter()
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                (d.code, source[range].to_owned())
+            })
+            .collect()
+    }
+
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
     /// 枚举常量的类体各是一个作用域，和外层同名不算。
     #[test]
@@ -2419,6 +2497,217 @@ class Generic<T, T> {}
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(clashes, ["f"], "{diags:?}");
+    }
+
+    /// 同一个编译单元里两个同名的顶层类型（class / interface / enum / record 都算）：
+    /// javac 报 `duplicate class`，报在后面的声明上；顶层类和成员类同名不算。
+    #[test]
+    fn duplicate_top_level_classes_in_one_file() {
+        let diags = check(
+            r#"
+class Dup { }
+class Dup { }
+interface Dup { }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["Dup", "Dup"], "{diags:?}");
+
+        // 带包名时报文里是点分的全名
+        let diags = check(
+            r#"
+package p;
+class Same { }
+class Same { }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["Same"], "{diags:?}");
+    }
+
+    /// 顶层类和成员类同名、和局部类 / 匿名类同名、以及不同包里的同名顶层类，都是合法的，
+    /// 不报 duplicate class。
+    #[test]
+    fn nested_local_and_other_package_names_are_clean() {
+        let diags = check(
+            r#"
+class Outer {
+    class Same { }
+}
+class Same { }
+class WithMembers {
+    void f() {
+        class Local { }
+        Runnable r = new Runnable() { public void run() {} };
+        Object l = Local::new;
+        Object o = r;
+    }
+}
+class Local { }
+"#,
+        );
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::DuplicateClass),
+            "{diags:?}"
+        );
+
+        let diags = check(
+            r#"
+//- /a/Alpha.java
+package a;
+class Alpha { }
+class Shared { }
+//- /b/Beta.java
+package b;
+class Beta { }
+class Shared { }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, Vec::<&str>::new(), "{diags:?}");
+    }
+
+    /// 同一个包、同一个编译上下文里的两个文件声明了同名顶层类：javac 报 duplicate class，
+    /// 报在文件号靠后的那个文件里，先声明的文件是干净的。
+    #[test]
+    fn duplicate_top_level_class_in_another_file_of_the_same_package() {
+        let text = r#"
+//- /p/C1.java
+package p;
+class C { }
+//- /p/C2.java
+package p;
+class C { }
+"#;
+        let diags = check_path(text, "/p/C1.java");
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::DuplicateClass),
+            "{diags:?}"
+        );
+        let diags = check_path(text, "/p/C2.java");
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["C"], "{diags:?}");
+    }
+
+    /// 报文里是点分的全名，中英文各一份。
+    #[test]
+    fn duplicate_class_message_names_the_class() {
+        let fx = fixture(
+            r#"
+package p;
+class Same { }
+class Same { }
+"#,
+        );
+        let file = fx.file().source;
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        let duplicate = diags
+            .iter()
+            .find(|d| d.code == DiagnosticCode::DuplicateClass)
+            .expect("应有 duplicate class 诊断");
+        assert!(
+            duplicate.message.contains("重复的类：p.Same")
+                || duplicate.message.contains("duplicate class: p.Same"),
+            "{}",
+            duplicate.message
+        );
+    }
+
+    /// 不同工程模块、或同一模块的 main 和 test 源码根里的同名顶层类：javac 分开编译，
+    /// 都是合法的声明，不报 duplicate class。
+    #[test]
+    fn same_top_level_name_in_other_modules_or_test_roots_is_clean() {
+        let mut fx = fixture(
+            r#"
+//- /a/src/main/java/p/C.java
+package p;
+class C { }
+//- /a/src/test/java/p/C.java
+package p;
+class C { }
+//- /b/src/main/java/p/C.java
+package p;
+class C { }
+"#,
+        );
+        assign_modules(
+            &mut fx,
+            &[
+                ("/a/src/test/java/p/C.java", 0, SourceRootKind::Test),
+                ("/b/src/main/java/p/C.java", 1, SourceRootKind::Main),
+            ],
+        );
+        let paths = [
+            "/a/src/main/java/p/C.java",
+            "/a/src/test/java/p/C.java",
+            "/b/src/main/java/p/C.java",
+        ];
+        for path in paths {
+            let file = fx.file_by_path(path).source;
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            assert!(
+                diags
+                    .iter()
+                    .all(|d| d.code != DiagnosticCode::DuplicateClass),
+                "{path}: {diags:?}"
+            );
+        }
+    }
+
+    /// 同一个上下文里的两个同名顶层类，即使全局索引的主副本在另一个模块里，也要报；
+    /// 报在编译顺序靠后的那个文件上，靠前的仍然干净。
+    #[test]
+    fn duplicate_class_when_primary_copy_is_in_another_module() {
+        let mut fx = fixture(
+            r#"
+//- /a/src/main/java/p/C.java
+package p;
+class C { }
+//- /b/src/main/java/p/C.java
+package p;
+class C { }
+//- /b/src/main/java/p/C2.java
+package p;
+class C { }
+"#,
+        );
+        assign_modules(
+            &mut fx,
+            &[
+                ("/b/src/main/java/p/C.java", 1, SourceRootKind::Main),
+                ("/b/src/main/java/p/C2.java", 1, SourceRootKind::Main),
+            ],
+        );
+        let duplicate_count = |path: &str| {
+            let file = fx.file_by_path(path).source;
+            diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::DuplicateClass)
+                .count()
+        };
+        assert_eq!(duplicate_count("/a/src/main/java/p/C.java"), 0);
+        assert_eq!(duplicate_count("/b/src/main/java/p/C.java"), 0);
+        assert_eq!(duplicate_count("/b/src/main/java/p/C2.java"), 1);
     }
 
     /// 记录体里的字段必须是 static、不能和组件同名；同名无参方法的返回类型要和组件一致。
