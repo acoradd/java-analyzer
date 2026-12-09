@@ -3029,6 +3029,30 @@ impl InferCtx<'_> {
                     operands: format!("{}, {}", lhs.display(self.db), rhs.display(self.db)),
                 },
             );
+            return;
+        }
+        // JLS 15.26.2：`E1 op= E2` 等价于 `E1 = (T) ((E1) op (E2))`，T 是 E1 的类型。
+        // 左边是包装类时，这个转换只能把运算结果装箱（`Integer i; i += 1`），不能把更宽的
+        // 基本类型装箱成它（`Integer i; i += 1L`）；基本类型左边仍保留复合赋值的隐式收窄
+        // （`int x; x += 1L` 合法）。这里判断的是二元运算的结果，不是右边的表达式：
+        // 装箱变量上的复合赋值没有常量表达式那条收窄规则（`Short s; s += 1` javac 也拒绝）。
+        if matches!(lhs, Ty::Class(..)) && lhs.unboxed(self.db).is_some() && !lhs.contains_unknown()
+        {
+            let db = self.db;
+            let result = self.binary_result(Some(binary), lhs, rhs);
+            if !result.is_unknown()
+                && !result.contains_unknown()
+                && !crate::subtype::is_assignable(db, &result, lhs)
+            {
+                self.diagnostic(
+                    expr.rhs()
+                        .map_or(expr.syntax().text_range(), |e| e.syntax().text_range()),
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: lhs.display(db),
+                        actual: result.display(db),
+                    },
+                );
+            }
         }
     }
 

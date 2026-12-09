@@ -4191,6 +4191,55 @@ class Main {
         );
     }
 
+    /// JLS 15.26.2：`E1 op= E2` 的隐式转换目标是 `E1` 的类型。包装类只能把二元运算的结果
+    /// 装箱回去，不能把更宽的基本类型收窄装箱（`Integer i; i += 1L;` javac 报
+    /// incompatible types）；基本类型左边的隐式收窄不受影响。
+    #[test]
+    fn compound_assign_to_boxed_variable_rejects_wider_result() {
+        let diags = check(
+            r#"
+class Main {
+    void f() {
+        Integer i = 1;
+        i += 1L;
+        i += 1.5;
+        i &= 1L;
+        Long l = 1L;
+        l += 1.5;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["1L", "1.5", "1L", "1.5"], "{diags:?}");
+    }
+
+    /// 包装类结果正好能装箱、以及基本类型左边的复合赋值，都照常通过。
+    #[test]
+    fn compound_assign_to_boxed_variable_accepts_assignable_result() {
+        let diags = check(
+            r#"
+class Main {
+    void f() {
+        Integer i = 1;
+        i += 1;
+        Long l = 1L;
+        l += 1;
+        Double d = 1.0;
+        d += 1;
+        int x = 1;
+        x += 1L;
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
     #[test]
     fn inspections_report_suspicious_expressions() {
         let diags = check(
