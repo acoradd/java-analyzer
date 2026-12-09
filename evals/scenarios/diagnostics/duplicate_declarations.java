@@ -7,6 +7,7 @@ class Duplicates {
     void method() {}
     void /*@dup_method*/method() {}
 
+    // 形参不同、擦除后相同：javac 报 name clash
     void erased(java.util.List<String> values) {}
     void /*@dup_erasure*/erased(java.util.List<Integer> values) {}
 
@@ -49,7 +50,7 @@ class Scopes {
 
 //? diag duplicate-variable dup_field
 //? diag duplicate-variable dup_method
-//? diag duplicate-variable dup_erasure
+//? diag name-clash dup_erasure
 //? diag duplicate-variable dup_varargs
 //? diag duplicate-variable dup_member
 //? diag duplicate-variable dup_member_kind

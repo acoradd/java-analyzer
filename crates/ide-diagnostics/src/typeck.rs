@@ -1617,6 +1617,10 @@ fn method_clashes(
             if overrides(db, a.id, b.id) || overrides(db, b.id, a.id) {
                 continue;
             }
+            // 同一个类里形参完全相同是重复定义（[`duplicate_methods`]），不是 name clash
+            if declared_a && declared_b && a.params == b.params {
+                continue;
+            }
             // 报在声明的方法上；同一个类里的两个方法报在后面的那个上。
             let target = if declared_b { b } else { a };
             if !reported.insert(target.id) {
@@ -3869,8 +3873,9 @@ fn duplicate_enum_constants(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// 同一个类体里签名相同的方法（JLS 8.4.2）：名字相同，形参类型的擦除形式也相同。
-/// 重载（形参类型不同）合法；只比较这个类体里直接声明的，继承来的方法不算。
+/// 同一个类体里签名相同的方法（JLS 8.4.2）：名字相同，形参类型也相同（`int...` 和 `int[]`
+/// 算相同）。形参不同、只是擦除后相同的是 name clash，由 [`method_clashes`] 报；
+/// 只比较这个类体里直接声明的，继承来的方法不算。
 fn duplicate_methods(
     db: &dyn Db,
     sema: &Semantics<'_>,
@@ -3885,10 +3890,11 @@ fn duplicate_methods(
             continue;
         };
         let sig = method_sig(db, id);
-        let Some(params) = erased_signature(db, &sig.params) else {
+        // 擦除不出来的签名（解析不全）不比较
+        if erased_signature(db, &sig.params).is_none() {
             continue;
-        };
-        if !seen.insert((name.text().to_string(), params)) {
+        }
+        if !seen.insert((name.text().to_string(), sig.params.clone())) {
             let Some(data) = class_data(db, id.class) else {
                 continue;
             };

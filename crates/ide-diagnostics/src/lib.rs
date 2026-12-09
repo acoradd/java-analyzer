@@ -1977,13 +1977,20 @@ class Main {
 class Generic<T, T> {}
 "#,
         );
+        // `f(List<String>)` 和 `f(List<Integer>)` 形参不同、擦除后相同，是 name clash
         let mut duplicates: Vec<_> = diags
             .iter()
             .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
             .map(|(_, text)| text.as_str())
             .collect();
         duplicates.sort_unstable();
-        assert_eq!(duplicates, ["A", "B", "T", "T", "f", "f", "x"], "{diags:?}");
+        assert_eq!(duplicates, ["A", "B", "T", "T", "f", "x"], "{diags:?}");
+        let clashes: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NameClash)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(clashes, ["f"], "{diags:?}");
     }
 
     /// 记录体里的字段必须是 static、不能和组件同名；同名无参方法的返回类型要和组件一致。
