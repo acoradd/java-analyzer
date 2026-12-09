@@ -475,6 +475,31 @@ class A {
         );
     }
 
+    /// `<T> static T m()`：修饰符写在类型参数后面是语法错误，但方法和它的类型参数照常解析。
+    #[test]
+    fn modifiers_after_type_params_keep_the_method() {
+        let text = "class A {\n    <T> static T first(java.util.List<T> l) { return l.get(0); }\n    <T> @Deprecated T annotated() { return null; }\n    int after() { return 1; }\n}\n";
+        let parse = CompilationUnit::parse(text);
+        assert_eq!(parse.syntax_node().text().to_string(), text);
+        assert_eq!(parse.errors().len(), 1, "{:#?}", parse.errors());
+        let methods: Vec<String> = parse
+            .syntax_node()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::METHOD_DECL)
+            .map(|n| {
+                let name = n.children().find(|c| c.kind() == SyntaxKind::NAME);
+                let type_params = n
+                    .children()
+                    .any(|c| c.kind() == SyntaxKind::TYPE_PARAM_LIST);
+                format!(
+                    "{}:{type_params}",
+                    name.map_or_else(String::new, |c| c.text().to_string())
+                )
+            })
+            .collect();
+        assert_eq!(methods, ["first:true", "annotated:true", "after:false"]);
+    }
+
     #[test]
     fn module_info() {
         check_ok(
