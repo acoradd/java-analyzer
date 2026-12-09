@@ -96,6 +96,8 @@ pub enum DiagnosticCode {
     StaticContext,
     MissingImplementation,
     InvalidOverride,
+    /// 非法的修饰符组合，或在不允许的位置用了修饰符
+    IllegalModifiers,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
@@ -222,6 +224,7 @@ impl DiagnosticCode {
             DiagnosticCode::StaticContext => "static-context",
             DiagnosticCode::MissingImplementation => "missing-implementation",
             DiagnosticCode::InvalidOverride => "invalid-override",
+            DiagnosticCode::IllegalModifiers => "illegal-modifiers",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::SealedSubtype => "sealed-subtype",
