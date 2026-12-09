@@ -399,17 +399,20 @@ impl InferCtx<'_> {
         // 期望类型是声明出来的目标类型：只传给方法调用本身和括号、条件表达式的分支
         let declared_target = std::mem::take(&mut self.declared_target);
         let ty = match expr {
-            ast::Expr::Literal(it) => match it.kind() {
-                Some(SyntaxKind::INT_LITERAL) => Ty::INT,
-                Some(SyntaxKind::LONG_LITERAL) => Ty::Primitive(PrimitiveType::Long),
-                Some(SyntaxKind::FLOAT_LITERAL) => Ty::Primitive(PrimitiveType::Float),
-                Some(SyntaxKind::DOUBLE_LITERAL) => Ty::Primitive(PrimitiveType::Double),
-                Some(SyntaxKind::CHAR_LITERAL) => Ty::Primitive(PrimitiveType::Char),
-                Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => Ty::string(db),
-                Some(SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => Ty::BOOLEAN,
-                Some(SyntaxKind::NULL_KW) => Ty::Null,
-                _ => Ty::Unknown,
-            },
+            ast::Expr::Literal(it) => {
+                self.check_int_literal_range(it);
+                match it.kind() {
+                    Some(SyntaxKind::INT_LITERAL) => Ty::INT,
+                    Some(SyntaxKind::LONG_LITERAL) => Ty::Primitive(PrimitiveType::Long),
+                    Some(SyntaxKind::FLOAT_LITERAL) => Ty::Primitive(PrimitiveType::Float),
+                    Some(SyntaxKind::DOUBLE_LITERAL) => Ty::Primitive(PrimitiveType::Double),
+                    Some(SyntaxKind::CHAR_LITERAL) => Ty::Primitive(PrimitiveType::Char),
+                    Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => Ty::string(db),
+                    Some(SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => Ty::BOOLEAN,
+                    Some(SyntaxKind::NULL_KW) => Ty::Null,
+                    _ => Ty::Unknown,
+                }
+            }
             ast::Expr::NameExpr(it) => {
                 return match it.name_ref() {
                     Some(name_ref) => self.resolve_simple_name(&name_ref),
@@ -719,6 +722,17 @@ impl InferCtx<'_> {
 
     // 下面几种表达式单独成函数（不内联）：`infer_value_inner` 随表达式的嵌套层层递归，
     // 它的栈帧要尽量小
+
+    /// 整数字面量超出 int / long 的范围时报错（JLS 3.10.1）。
+    #[inline(never)]
+    fn check_int_literal_range(&mut self, lit: &ast::Literal) {
+        if super::int_literal_out_of_range(lit) {
+            self.diagnostic(
+                lit.syntax().text_range(),
+                InferDiagnosticKind::IntegerLiteralOutOfRange,
+            );
+        }
+    }
 
     /// 有 `null` 结果时不是数值 switch：各结果装箱后取最小上界（JLS §15.28.1），
     /// `l` 和 `null` 得到 Long。只处理装箱后都相同的情况，其余照条件表达式的规则合并
