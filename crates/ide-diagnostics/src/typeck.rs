@@ -3583,11 +3583,16 @@ fn switch_dominance(
         let mut dominators: Vec<Ty> = Vec::new();
         let mut default_label: Option<TextRange> = None;
         let mut unconditional: Option<TextRange> = None;
+        // 已经出现过 `case null`（含 `case null, default`）：后面的 null 标签是重复，由别的检查负责
+        let mut seen_null = false;
         for case in block.cases() {
             let Some(label) = case.label() else {
                 break;
             };
             let guarded = label.guard().is_some();
+            // 这个标签之前已经有 `default`：后面的模式 / null 标签永远匹配不到（javac: pattern.dominated）。
+            // `default` 自己的标签不算，同一条 `case null, default` 里的 null 也不算。
+            let after_default = default_label.is_some();
             if label
                 .syntax()
                 .children_with_tokens()
@@ -3625,6 +3630,11 @@ fn switch_dominance(
                     continue;
                 }
                 let range = pattern.syntax().text_range();
+                // default 之后出现的模式（带不带守卫都一样）永远匹配不到
+                if after_default {
+                    out.push(dominated(range));
+                    continue;
+                }
                 if dominators
                     .iter()
                     .any(|d| is_unconditional(db, &ty, d) == Some(true))
@@ -3652,6 +3662,11 @@ fn switch_dominance(
             }
             for expr in label.exprs() {
                 if expr.syntax().text() == "null" {
+                    // `default` 之后的 null 标签也匹配不到；重复的 null 由重复标签检查负责
+                    if !seen_null && after_default {
+                        out.push(dominated(expr.syntax().text_range()));
+                    }
+                    seen_null = true;
                     continue;
                 }
                 // 枚举常量的简单名不一定有类型记录，它的类型就是选择器的类型

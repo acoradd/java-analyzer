@@ -4191,6 +4191,45 @@ class Main {
         );
     }
 
+    /// `default` 之后的模式标签和 null 标签永远匹配不到（javac: pattern.dominated）；
+    /// 带守卫的模式也一样。常量标签在 default 之后是合法的，不报。
+    #[test]
+    fn pattern_after_default_is_dominated() {
+        let diags = check(
+            r#"
+class Main {
+    int f(Object o) {
+        return switch (o) { default -> 0; case String s -> 1; };
+    }
+    int g(Object o) {
+        switch (o) { default: break; case String s: break; }
+        return 0;
+    }
+    int h(Object o) {
+        return switch (o) { case null, default -> 0; case String s -> 1; };
+    }
+    int i(Object o, boolean b) {
+        return switch (o) { default -> 0; case String s when b -> 1; };
+    }
+    int j(Object o) {
+        switch (o) { default: break; case null: break; }
+        return 0;
+    }
+}
+"#,
+        );
+        let dominated: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DominatedCase)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            dominated,
+            ["String s", "String s", "String s", "String s", "null"],
+            "{diags:?}"
+        );
+    }
+
     /// JLS 15.26.2：`E1 op= E2` 的隐式转换目标是 `E1` 的类型。包装类只能把二元运算的结果
     /// 装箱回去，不能把更宽的基本类型收窄装箱（`Integer i; i += 1L;` javac 报
     /// incompatible types）；基本类型左边的隐式收窄不受影响。
