@@ -572,29 +572,7 @@ impl InferCtx<'_> {
                 let operand = it
                     .operand()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                let op = it.op_token();
-                if let Some(op) = &op {
-                    let ok = match op.kind() {
-                        SyntaxKind::BANG => {
-                            operand.unboxed(self.db) == Some(PrimitiveType::Boolean)
-                        }
-                        _ => operand.unboxed(self.db).is_some_and(|p| p.is_numeric()),
-                    };
-                    if !ok && self.is_simple_ty(&operand) {
-                        self.diagnostic(
-                            it.syntax().text_range(),
-                            InferDiagnosticKind::BadOperand {
-                                op: op.text().to_string(),
-                                operands: operand.display(self.db),
-                            },
-                        );
-                    }
-                }
-                match op.map(|t| t.kind()) {
-                    Some(SyntaxKind::BANG) => Ty::BOOLEAN,
-                    Some(SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS) => operand,
-                    _ => self.unary_promote(&operand),
-                }
+                self.unary_result(it, operand)
             }
             ast::Expr::PostfixExpr(it) => {
                 let operand = it
@@ -731,6 +709,43 @@ impl InferCtx<'_> {
                 lit.syntax().text_range(),
                 InferDiagnosticKind::IntegerLiteralOutOfRange,
             );
+        }
+    }
+
+    /// 一元表达式：检查操作数类型，算出结果类型。
+    #[inline(never)]
+    fn unary_result(&mut self, it: &ast::UnaryExpr, operand: Ty) -> Ty {
+        let op = it.op_token();
+        if let Some(op) = &op {
+            let ok = match op.kind() {
+                SyntaxKind::BANG => operand.unboxed(self.db) == Some(PrimitiveType::Boolean),
+                // 一元 `~` 只接受整型（含包装类），浮点、布尔和引用类型都不行
+                SyntaxKind::TILDE => self.is_integral(&operand),
+                _ => operand.unboxed(self.db).is_some_and(|p| p.is_numeric()),
+            };
+            if !ok && self.is_simple_ty(&operand) {
+                self.diagnostic(
+                    it.syntax().text_range(),
+                    InferDiagnosticKind::BadOperand {
+                        op: op.text().to_string(),
+                        operands: operand.display(self.db),
+                    },
+                );
+            }
+        }
+        match op.map(|t| t.kind()) {
+            Some(SyntaxKind::BANG) => Ty::BOOLEAN,
+            Some(SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS) => operand,
+            // `~` 的结果是一元数值提升后的 int / long；操作数不合法时按未知类型处理，
+            // 免得 javac 只报一次 bad operand 的地方再连带报出类型不匹配
+            Some(SyntaxKind::TILDE) => {
+                if self.is_integral(&operand) {
+                    self.unary_promote(&operand)
+                } else {
+                    Ty::Unknown
+                }
+            }
+            _ => self.unary_promote(&operand),
         }
     }
 
