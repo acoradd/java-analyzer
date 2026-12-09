@@ -602,9 +602,12 @@ impl<'a> MaybeAssigned<'a> {
         };
         let mut merged = try_state;
         for catch in try_stmt.catch_clauses() {
+            // catch 可能在 try 体执行到一半时进来：入口状态要把 try 的“可能已赋值”并进来，
+            // 否则 `try { x = 1; } catch (...) { x = 2; }` 里的重复赋值会漏报
+            let catch_entry = entry.merge(try_state);
             let catch_state = match catch.body() {
-                Some(body) => self.stmt(body.syntax(), entry),
-                None => entry,
+                Some(body) => self.stmt(body.syntax(), catch_entry),
+                None => catch_entry,
             };
             merged = merged.merge(catch_state);
         }
