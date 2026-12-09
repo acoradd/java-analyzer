@@ -1184,6 +1184,16 @@ fn import_diagnostics(
             }
         }
 
+        // 单个静态导入 `import static Type.member;`：成员必须存在并且是静态的。
+        // 按需导入（`Type.*`）没法逐个确认，不在这里检查。
+        if is_static && !on_demand {
+            if let Some(class) =
+                hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
+            {
+                static_import_member(db, class, last.as_str(), name.syntax().text_range(), out);
+            }
+        }
+
         if !config.unused_imports {
             continue;
         }
@@ -1203,6 +1213,56 @@ fn import_diagnostics(
             });
         }
     }
+}
+
+/// 单个静态导入 `import static Type.member;` 的成员检查：成员必须存在，并且至少有一个
+/// 同名的静态字段 / 方法（成员类型也算）。继承来的静态成员同样合法。
+///
+/// 只在继承层次完全解析、不涉及 Lombok 时下结论：注解处理器可能凭空生成成员，
+/// 拿不准时宁可放过。
+fn static_import_member(
+    db: &dyn Db,
+    class: hir::ClassId,
+    member: &str,
+    range: TextRange,
+    out: &mut Vec<Diagnostic>,
+) {
+    if !hierarchy_is_resolved(db, class) || typeck::lombok_involved(db, class) {
+        return;
+    }
+    let receiver = hir::Ty::class(class);
+    let mut found = false;
+    let mut is_static = false;
+    if let Some(field) = hir::lookup_field(db, &receiver, member) {
+        found = true;
+        // 拿不到修饰符时从宽当成静态
+        is_static |= hir::field_flags(db, field.id).is_none_or(|flags| flags.is_static());
+    }
+    let methods = hir::lookup_methods(db, &receiver, member);
+    if !methods.is_empty() {
+        found = true;
+        is_static |= methods.iter().any(|method| {
+            hir::method_data(db, method.id).is_some_and(|data| data.flags.is_static())
+        });
+    }
+    // 成员类型：静态导入一个嵌套类型也是合法的
+    if hir::member_type(db, class, member).is_some() {
+        return;
+    }
+    if found && is_static {
+        return;
+    }
+    out.push(Diagnostic {
+        range,
+        message: base_db::tr!(
+            "无法解析静态导入的成员 `{}`",
+            "Cannot resolve static import member `{}`",
+            member
+        ),
+        severity: Severity::Error,
+        code: DiagnosticCode::UnresolvedImport,
+        unused: false,
+    });
 }
 
 /// 可以简化的写法（快速修复用）。
@@ -4299,6 +4359,53 @@ class Main {
         ];
         assert!(
             diags.iter().all(|(code, _)| !flow_codes.contains(code)),
+            "{diags:?}"
+        );
+    }
+
+    /// 静态导入的成员必须存在并且是静态的（字段、方法或成员类型），继承来的静态成员也
+    /// 合法。按需导入没法逐个确认，不检查。
+    #[test]
+    fn static_import_of_missing_or_instance_member_is_reported() {
+        let diags = check(
+            r#"
+//- /Main.java
+import static p.Lib.missing;
+import static p.Lib.instanceField;
+import static p.Lib.instanceMethod;
+import static p.Lib.CONST;
+import static p.Lib.staticMethod;
+import static p.Lib.Inner;
+import static p.Lib.*;
+import static p.Sub.inherited;
+class Main { void f() { } }
+//- /p/Lib.java
+package p;
+public class Lib {
+    public static final int CONST = 1;
+    public int instanceField;
+    public static void staticMethod() {}
+    public void instanceMethod() {}
+    public static class Inner {}
+    public static int inherited = 2;
+}
+//- /p/Sub.java
+package p;
+public class Sub extends Lib {}
+"#,
+        );
+        let unresolved: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unresolved,
+            [
+                "p.Lib.missing",
+                "p.Lib.instanceField",
+                "p.Lib.instanceMethod"
+            ],
             "{diags:?}"
         );
     }
