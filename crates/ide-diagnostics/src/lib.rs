@@ -3843,6 +3843,183 @@ class W {
         );
     }
 
+    /// 只收 `IllegalModifiers` 诊断，按 (名字, 消息) 返回，用来核对报的是哪条规则。
+    fn check_illegal_messages(text: &str) -> Vec<(String, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let source: &str = file.text(&fx.db);
+        diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IllegalModifiers)
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                (source[range].to_owned(), d.message)
+            })
+            .collect()
+    }
+
+    fn is_illegal_combination(messages: &[(String, String)], at: &str, a: &str, b: &str) -> bool {
+        messages.iter().any(|(name, message)| {
+            name == at
+                && message.contains(a)
+                && message.contains(b)
+                && (message.contains("combination") || message.contains("组合"))
+        })
+    }
+
+    fn is_not_allowed(messages: &[(String, String)], at: &str, modifier: &str) -> bool {
+        messages.iter().any(|(name, message)| {
+            name == at
+                && message.contains(modifier)
+                && (message.contains("not allowed") || message.contains("不能用"))
+        })
+    }
+
+    /// #270：javac 拒绝但此前 analyzer 静默的几种修饰符写法。
+    #[test]
+    fn remaining_illegal_modifiers() {
+        let source = r#"
+class C {
+    final volatile int x = 1;
+    transient void f() {}
+    public protected void g() {}
+    public protected class N {}
+    public protected int y;
+    public protected C() {}
+}
+static class D {}
+private class E {}
+"#;
+        let diags = check(source);
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            illegal,
+            ["x", "f", "g", "N", "y", "C", "D", "E"],
+            "{diags:?}"
+        );
+
+        let messages = check_illegal_messages(source);
+        assert!(
+            is_illegal_combination(&messages, "x", "final", "volatile"),
+            "{messages:?}"
+        );
+        assert!(is_not_allowed(&messages, "f", "transient"), "{messages:?}");
+        assert!(
+            is_illegal_combination(&messages, "g", "public", "protected"),
+            "{messages:?}"
+        );
+        assert!(
+            is_illegal_combination(&messages, "N", "public", "protected"),
+            "{messages:?}"
+        );
+        assert!(
+            is_illegal_combination(&messages, "y", "public", "protected"),
+            "{messages:?}"
+        );
+        assert!(
+            is_illegal_combination(&messages, "C", "public", "protected"),
+            "{messages:?}"
+        );
+        assert!(is_not_allowed(&messages, "D", "static"), "{messages:?}");
+        assert!(is_not_allowed(&messages, "E", "private"), "{messages:?}");
+    }
+
+    /// 顶层类型只禁 static / private / protected；成员类、局部类和匿名类带上这些修饰符
+    /// 仍然合法（局部类不能写 static，匿名类不能写修饰符，这里只测成员类）。
+    #[test]
+    fn remaining_illegal_modifiers_top_level_vs_nested() {
+        let diags = check(
+            r#"
+static class D {}
+private class E {}
+protected class F {}
+class C {
+    static class S {}
+    private class P {}
+    protected class Q {}
+    void m() {
+        class Local {}
+        Object o = new Object() {};
+    }
+}
+"#,
+        );
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(illegal, ["D", "E", "F"], "{diags:?}");
+    }
+
+    /// 单个访问修饰符、成员类上的 static / private、final 字段（没有 volatile）以及
+    /// 顶层的 public / abstract / final / strictfp 都不该报。
+    #[test]
+    fn remaining_illegal_modifiers_clean_shapes() {
+        let diags = check(
+            r#"
+class C {
+    final int x = 1;
+    volatile int y;
+    transient int z;
+    public void a() {}
+    protected void b() {}
+    private void c() {}
+    static class S {}
+    private class P {}
+}
+public class Top {}
+abstract class A {}
+final class F {}
+strictfp class Strict {}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::IllegalModifiers),
+            "{diags:?}"
+        );
+    }
+
+    /// 已有的 abstract/final 检查照常报，且同一处不会再多出一条（包括新检查本可报的
+    /// `static not allowed` 和 `public and protected`）。
+    #[test]
+    fn remaining_illegal_modifiers_do_not_duplicate_existing() {
+        let source = r#"
+static abstract final class Top {}
+class C {
+    abstract final void m();
+    public protected abstract final class N {}
+}
+"#;
+        let diags = check(source);
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(illegal, ["Top", "m", "N"], "{diags:?}");
+        let messages = check_illegal_messages(source);
+        assert!(
+            is_illegal_combination(&messages, "Top", "abstract", "final"),
+            "{messages:?}"
+        );
+        assert!(!is_not_allowed(&messages, "Top", "static"), "{messages:?}");
+        assert!(
+            is_illegal_combination(&messages, "m", "abstract", "final"),
+            "{messages:?}"
+        );
+        assert!(
+            is_illegal_combination(&messages, "N", "abstract", "final"),
+            "{messages:?}"
+        );
+    }
+
     #[test]
     fn reports_syntax_errors() {
         let diags = check("class Main { void f() { int x = ; } }");

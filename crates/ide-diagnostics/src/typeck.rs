@@ -4643,6 +4643,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         }
         if let Some(decl) = ast::TypeDecl::cast(node.clone()) {
             type_decl_modifier_checks(&decl, out);
+            remaining_modifier_checks(&node, out);
             // 局部类（及其成员类）：class_of_decl 拿不到，按声明节点找
             let is_local = node
                 .ancestors()
@@ -4720,6 +4721,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             }
         } else if let Some(method) = ast::MethodDecl::cast(node.clone()) {
             method_modifier_checks(&method, out);
+            remaining_modifier_checks(&node, out);
             let id = member_method_id(sema, file, &node);
             if let (Some(id), Some(name)) = (id, method.name()) {
                 let override_range = override_annotation_range(db, sema, file, &method);
@@ -4727,6 +4729,9 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             }
         } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
             constructor_modifier_checks(&ctor, out);
+            remaining_modifier_checks(&node, out);
+        } else if node.kind() == SyntaxKind::FIELD_DECL {
+            remaining_modifier_checks(&node, out);
         }
     }
 }
@@ -5028,6 +5033,146 @@ fn modifier_not_allowed_message(modifier: &str) -> String {
         "modifier {} not allowed here",
         modifier
     )
+}
+
+/// #270 里剩下的几种确定错误。已有的 `type_decl_modifier_checks` /
+/// `method_modifier_checks` 保持原样；这里只补：字段上的 `final` + `volatile`、方法上的
+/// `transient`、访问修饰符冲突，以及顶层类型上不允许的 `static` / `private` / `protected`。
+///
+/// 每个声明最多一条（javac 对一个声明也只报一条）：同一范围已经有 `IllegalModifiers`
+/// 就不再报，避免和已有检查重复。字段有多个变量声明符时按 javac 的习惯逐个报。
+fn remaining_modifier_checks(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    if let Some(decl) = ast::TypeDecl::cast(node.clone()) {
+        let Some(list) = decl.modifier_list() else {
+            return;
+        };
+        let range = decl
+            .name()
+            .map(|name| name.syntax().text_range())
+            .unwrap_or_else(|| list.syntax().text_range());
+        if illegal_modifier_reported(out, range) {
+            return;
+        }
+        // 顶层类型只允许 public / abstract / final / strictfp（以及不写访问修饰符）；
+        // 成员类、局部类的 static / private / protected 照常合法。
+        if node
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::COMPILATION_UNIT)
+        {
+            let message = [
+                (SyntaxKind::STATIC_KW, "static"),
+                (SyntaxKind::PRIVATE_KW, "private"),
+                (SyntaxKind::PROTECTED_KW, "protected"),
+            ]
+            .into_iter()
+            .find(|(kind, _)| list.has(*kind))
+            .map(|(_, name)| modifier_not_allowed_message(name));
+            if let Some(message) = message {
+                out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+                return;
+            }
+        }
+        if let Some(message) = access_pair_message(&list) {
+            out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+        }
+    } else if let Some(method) = ast::MethodDecl::cast(node.clone()) {
+        let Some(list) = method.modifier_list() else {
+            return;
+        };
+        let range = method
+            .name()
+            .map(|name| name.syntax().text_range())
+            .unwrap_or_else(|| list.syntax().text_range());
+        if illegal_modifier_reported(out, range) {
+            return;
+        }
+        if list.has(SyntaxKind::TRANSIENT_KW) {
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                modifier_not_allowed_message("transient"),
+            ));
+            return;
+        }
+        if let Some(message) = access_pair_message(&list) {
+            out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+        }
+    } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
+        let Some(list) = ctor.modifier_list() else {
+            return;
+        };
+        let range = ctor
+            .name()
+            .map(|name| name.syntax().text_range())
+            .unwrap_or_else(|| list.syntax().text_range());
+        if illegal_modifier_reported(out, range) {
+            return;
+        }
+        if list.has(SyntaxKind::TRANSIENT_KW) {
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                modifier_not_allowed_message("transient"),
+            ));
+            return;
+        }
+        if let Some(message) = access_pair_message(&list) {
+            out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+        }
+    } else if let Some(field) = ast::FieldDecl::cast(node.clone()) {
+        let Some(list) = field.modifier_list() else {
+            return;
+        };
+        let message = if let Some(message) = access_pair_message(&list) {
+            Some(message)
+        } else if list.has(SyntaxKind::FINAL_KW) && list.has(SyntaxKind::VOLATILE_KW) {
+            Some(illegal_combination_message("final", "volatile"))
+        } else {
+            None
+        };
+        let Some(message) = message else {
+            return;
+        };
+        let mut ranges: Vec<_> = field
+            .declarators()
+            .filter_map(|d| d.name().map(|name| name.syntax().text_range()))
+            .collect();
+        if ranges.is_empty() {
+            ranges.push(list.syntax().text_range());
+        }
+        for range in ranges {
+            if illegal_modifier_reported(out, range) {
+                continue;
+            }
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                message.clone(),
+            ));
+        }
+    }
+}
+
+fn illegal_modifier_reported(out: &[Diagnostic], range: TextRange) -> bool {
+    out.iter()
+        .any(|d| d.code == DiagnosticCode::IllegalModifiers && d.range == range)
+}
+
+/// 访问修饰符冲突，按 public → protected → private 的顺序只取一对（#270）。
+/// 单个访问修饰符本身不在这里报。
+fn access_pair_message(list: &ast::ModifierList) -> Option<String> {
+    let public = list.has(SyntaxKind::PUBLIC_KW);
+    let protected = list.has(SyntaxKind::PROTECTED_KW);
+    let private = list.has(SyntaxKind::PRIVATE_KW);
+    if public && protected {
+        Some(illegal_combination_message("public", "protected"))
+    } else if public && private {
+        Some(illegal_combination_message("public", "private"))
+    } else if protected && private {
+        Some(illegal_combination_message("protected", "private"))
+    } else {
+        None
+    }
 }
 
 /// 显式的 `extends` / `implements` 类型（JLS 8.1.4、9.1.2）：
