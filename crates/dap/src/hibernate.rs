@@ -4,6 +4,9 @@
 //! - 已经加载的集合照常按元素展开，代理显示成它代理的实体；
 //! - 还没加载的显示成 DAP 的 lazy 变量（`presentationHint.lazy`），客户端要值时才加载。
 //!
+//! - 没有会话可用来加载时（会话已关闭，又没开 `hibernate.enable_lazy_load_no_trans`）不提供加载，
+//!   只显示字段：加载只会抛出 `LazyInitializationException`。
+//!
 //! 字段名在 Hibernate 5.6 和 6、7 里相同。
 
 use crate::{
@@ -23,13 +26,14 @@ const PROXY: &str = "Lorg/hibernate/proxy/HibernateProxy;";
 const INTERCEPTOR: &str = "$$_hibernate_interceptor";
 
 pub(crate) enum Lazy {
-    /// 持久化集合；加载过的按普通集合显示
-    Collection { initialized: bool },
+    /// 持久化集合；加载过的按普通集合显示。`loadable`：有会话可以加载它
+    Collection { initialized: bool, loadable: bool },
     /// 实体代理：`target` 是加载过的实体，`id` 是实体的标识
     Proxy {
         initializer: u64,
         target: Option<u64>,
         id: Value,
+        loadable: bool,
     },
 }
 
@@ -51,6 +55,23 @@ fn initialized(vm: &Vm, object: u64, class: u64) -> anyhow::Result<Option<bool>>
     })
 }
 
+/// 能不能加载：关联着会话，或者允许在会话外加载（`hibernate.enable_lazy_load_no_trans`）。
+/// 会话关闭时 Hibernate 会清掉集合和代理里的 `session`。认不出字段时当作能加载，
+/// 加载失败会显示 Hibernate 的异常。
+fn loadable(vm: &Vm, object: u64, class: u64) -> anyhow::Result<bool> {
+    let session = match field(vm, object, class, "session")? {
+        Some(session) => session,
+        None => return Ok(true),
+    };
+    if !session.is_null() {
+        return Ok(true);
+    }
+    Ok(matches!(
+        field(vm, object, class, "allowLoadOutsideTransaction")?,
+        Some(Value::Boolean(true))
+    ))
+}
+
 /// Hibernate 的集合或代理；别的对象（或者认不出字段的版本）返回 `None`。
 pub(crate) fn classify(
     vm: &Vm,
@@ -60,9 +81,14 @@ pub(crate) fn classify(
 ) -> anyhow::Result<Option<Lazy>> {
     for collection in COLLECTIONS {
         if is_subtype(vm, class, signature, collection)? {
-            return Ok(
-                initialized(vm, id, class)?.map(|initialized| Lazy::Collection { initialized })
-            );
+            let Some(initialized) = initialized(vm, id, class)? else {
+                return Ok(None);
+            };
+            let loadable = initialized || loadable(vm, id, class)?;
+            return Ok(Some(Lazy::Collection {
+                initialized,
+                loadable,
+            }));
         }
     }
     if !is_subtype(vm, class, signature, PROXY)? {
@@ -83,9 +109,11 @@ pub(crate) fn classify(
         tag: crate::jdwp::tag::OBJECT,
         id: 0,
     });
+    let loadable = initialized || loadable(vm, initializer, initializer_class)?;
     Ok(Some(Lazy::Proxy {
         initializer,
         target,
         id,
+        loadable,
     }))
 }

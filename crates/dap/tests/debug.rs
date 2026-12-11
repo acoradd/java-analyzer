@@ -726,6 +726,8 @@ import java.util.AbstractCollection;
 
 public abstract class AbstractPersistentCollection<E> extends AbstractCollection<E> {
     private boolean initialized;
+    public Object session = "open";
+    public boolean allowLoadOutsideTransaction;
     protected abstract void load();
     public final void forceInitialization() {
         if (!initialized) { load(); initialized = true; demo.Lazy.loads++; }
@@ -770,6 +772,8 @@ public class AbstractLazyInitializer {
     private Object id;
     private Object target;
     private boolean initialized;
+    public Object session = "open";
+    public boolean allowLoadOutsideTransaction;
     private final Object source;
     public AbstractLazyInitializer(Object id, Object source) { this.id = id; this.source = source; }
     public final void initialize() {
@@ -814,6 +818,9 @@ public class Lazy {
         ready.$$_hibernate_interceptor.initialize();
         Thing waiting = new ThingProxy(new AbstractLazyInitializer(8L, new Thing("t8")));
         Thing broken = new ThingProxy(new AbstractLazyInitializer(9L, null));
+        PersistentSet<String> detached = new PersistentSet<>(Arrays.asList("d")); detached.session = null;
+        PersistentSet<String> noTrans = new PersistentSet<>(Arrays.asList("n")); noTrans.session = null; noTrans.allowLoadOutsideTransaction = true;
+        ThingProxy gone = new ThingProxy(new AbstractLazyInitializer(10L, new Thing("t10"))); gone.$$_hibernate_interceptor.session = null;
         System.out.println("stop " + loads);
     }
 }
@@ -868,12 +875,12 @@ fn hibernate_collections_and_proxies_load_only_when_asked() {
     client.wait_event("initialized");
     client.request(
         "setBreakpoints",
-        json!({"source": {"path": source}, "breakpoints": [{"line": 30}]}),
+        json!({"source": {"path": source}, "breakpoints": [{"line": 33}]}),
     );
     client.request("configurationDone", json!({}));
     let thread = client.wait_stopped("breakpoint");
     let (frame, _, line, _) = client.top_frame(thread);
-    assert_eq!(line, 30);
+    assert_eq!(line, 33);
     assert_eq!(client.evaluate(frame, "loads"), "2");
     let locals = raw_locals(&mut client, frame);
     let reference = |var: &Value| var["variablesReference"].as_i64().unwrap();
@@ -917,6 +924,29 @@ fn hibernate_collections_and_proxies_load_only_when_asked() {
     let broken = raw_var(&locals, "broken").clone();
     assert!(is_lazy(&closed) && is_lazy(&broken));
 
+    // 会话已经关闭（Hibernate 清掉了 session）：加载只会失败，所以不提供，展开显示字段
+    let detached = raw_var(&locals, "detached").clone();
+    assert_eq!(
+        after_id(detached["value"].as_str().unwrap(), "PersistentSet"),
+        "not initialized, no session"
+    );
+    assert!(!is_lazy(&detached), "{detached}");
+    let fields = client.variables(reference(&detached));
+    assert_eq!(value_of(&fields, "initialized").1, "false");
+    let gone = raw_var(&locals, "gone").clone();
+    assert_eq!(
+        after_id(gone["value"].as_str().unwrap(), "Lazy$ThingProxy"),
+        "not initialized, id=10, no session"
+    );
+    assert!(!is_lazy(&gone), "{gone}");
+    // 开了 hibernate.enable_lazy_load_no_trans：没有会话也能加载
+    let no_trans = raw_var(&locals, "noTrans").clone();
+    assert_eq!(
+        after_id(no_trans["value"].as_str().unwrap(), "PersistentSet"),
+        "not initialized"
+    );
+    assert!(is_lazy(&no_trans), "{no_trans}");
+
     // 到这里显示和展开都没有加载
     assert_eq!(client.evaluate(frame, "loads"), "2");
 
@@ -954,9 +984,13 @@ fn hibernate_collections_and_proxies_load_only_when_asked() {
     }
     assert_eq!(client.evaluate(frame, "loads"), "4");
 
+    let value = client.variables(reference(&no_trans));
+    assert_eq!(after_id(&value[0].1, "PersistentSet"), "size=1");
+    assert_eq!(client.evaluate(frame, "loads"), "5");
+
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
-    assert!(client.output.contains("stop 4"), "{}", client.output);
+    assert!(client.output.contains("stop 5"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }

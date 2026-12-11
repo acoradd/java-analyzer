@@ -242,30 +242,42 @@ impl Session {
                 };
                 return self.try_describe(vm, &target, declared);
             }
-            Some(Lazy::Proxy { id: entity, .. }) => Some(match entity.is_null() {
-                true => trs!("未加载", "not initialized").to_owned(),
-                false => tr!(
-                    "未加载，id={}",
-                    "not initialized, id={}",
-                    self.describe(vm, &entity, None).value
-                ),
-            }),
-            Some(Lazy::Collection { initialized: false }) => {
-                Some(trs!("未加载", "not initialized").to_owned())
-            }
+            Some(Lazy::Proxy {
+                id: entity,
+                loadable,
+                ..
+            }) => Some((
+                match entity.is_null() {
+                    true => trs!("未加载", "not initialized").to_owned(),
+                    false => tr!(
+                        "未加载，id={}",
+                        "not initialized, id={}",
+                        self.describe(vm, &entity, None).value
+                    ),
+                },
+                loadable,
+            )),
+            Some(Lazy::Collection {
+                initialized: false,
+                loadable,
+            }) => Some((trs!("未加载", "not initialized").to_owned(), loadable)),
             _ => None,
         };
-        if let Some(state) = not_initialized {
-            // 加载要查询数据库：等客户端要值。悬停时只显示字段
+        if let Some((mut state, loadable)) = not_initialized {
+            if !loadable {
+                state.push_str(trs!("，没有会话", ", no session"));
+            }
+            // 加载要查询数据库：等客户端要值。悬停时、或者没有会话可用来加载时只显示字段
+            let lazy = loadable && !self.hovering;
             return Ok(Described {
                 value: format!("{}@{id} {state}", simple_name(&type_name)),
                 type_name,
-                reference: Some(match self.hovering {
-                    true => VarRef::Object(id),
-                    false => VarRef::Load(id),
+                reference: Some(match lazy {
+                    true => VarRef::Load(id),
+                    false => VarRef::Object(id),
                 }),
                 indexed: None,
-                lazy: !self.hovering,
+                lazy,
             });
         }
         let chain = vm.class_chain(class)?;
@@ -613,7 +625,9 @@ impl Session {
         let class = vm.object_type(id)?;
         let signature = vm.class_signature(class)?;
         let (object, method) = match hibernate::classify(vm, id, class, &signature)? {
-            Some(Lazy::Collection { initialized: false }) => (id, "forceInitialization"),
+            Some(Lazy::Collection {
+                initialized: false, ..
+            }) => (id, "forceInitialization"),
             Some(Lazy::Proxy {
                 initializer,
                 target: None,
