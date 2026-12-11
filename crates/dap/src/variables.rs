@@ -8,6 +8,7 @@ use serde_json::{json, Value as Json};
 
 use crate::{
     evaluator::{is_subtype, Cx, Val, OBJECT},
+    hibernate::{self, Lazy},
     jdwp::{self, signature_to_type_name, simple_name, tag, FieldInfo, Value, Vm},
     session::{FrameRef, Session, VarRef},
 };
@@ -91,6 +92,8 @@ pub(crate) struct Described {
     type_name: String,
     reference: Option<VarRef>,
     indexed: Option<i64>,
+    /// 值还没算出来（DAP 的 `presentationHint.lazy`）：客户端要值时用 `reference` 取
+    lazy: bool,
 }
 
 fn quote(text: &str) -> String {
@@ -158,6 +161,7 @@ impl Session {
                 type_name: declared.map(signature_to_type_name).unwrap_or_default(),
                 reference: None,
                 indexed: None,
+                lazy: false,
             },
         }
     }
@@ -174,6 +178,7 @@ impl Session {
                 type_name: type_name.to_owned(),
                 reference: None,
                 indexed: None,
+                lazy: false,
             });
         }
         let Value::Object { tag: value_tag, id } = *value else {
@@ -185,6 +190,7 @@ impl Session {
                 type_name: declared.map(signature_to_type_name).unwrap_or_default(),
                 reference: None,
                 indexed: None,
+                lazy: false,
             });
         }
         if value_tag == tag::STRING {
@@ -193,6 +199,7 @@ impl Session {
                 type_name: "java.lang.String".to_owned(),
                 reference: None,
                 indexed: None,
+                lazy: false,
             });
         }
         let class = vm.object_type(id)?;
@@ -206,6 +213,7 @@ impl Session {
                 type_name,
                 reference: Some(VarRef::Array { id, signature }),
                 indexed: Some(len as i64),
+                lazy: false,
             });
         }
         if BOXED.contains(&type_name.as_str()) {
@@ -217,9 +225,48 @@ impl Session {
                         type_name,
                         reference: None,
                         indexed: None,
+                        lazy: false,
                     });
                 }
             }
+        }
+        let not_initialized = match hibernate::classify(vm, id, class, &signature)? {
+            // 加载过的代理显示成它代理的实体
+            Some(Lazy::Proxy {
+                target: Some(target),
+                ..
+            }) => {
+                let target = Value::Object {
+                    tag: tag::OBJECT,
+                    id: target,
+                };
+                return self.try_describe(vm, &target, declared);
+            }
+            Some(Lazy::Proxy { id: entity, .. }) => Some(match entity.is_null() {
+                true => trs!("未加载", "not initialized").to_owned(),
+                false => tr!(
+                    "未加载，id={}",
+                    "not initialized, id={}",
+                    self.describe(vm, &entity, None).value
+                ),
+            }),
+            Some(Lazy::Collection { initialized: false }) => {
+                Some(trs!("未加载", "not initialized").to_owned())
+            }
+            _ => None,
+        };
+        if let Some(state) = not_initialized {
+            // 加载要查询数据库：等客户端要值。悬停时只显示字段
+            return Ok(Described {
+                value: format!("{}@{id} {state}", simple_name(&type_name)),
+                type_name,
+                reference: Some(match self.hovering {
+                    true => VarRef::Object(id),
+                    false => VarRef::Load(id),
+                }),
+                indexed: None,
+                lazy: !self.hovering,
+            });
         }
         let chain = vm.class_chain(class)?;
         let mut display = format!("{}@{id}", simple_name(&type_name));
@@ -257,6 +304,7 @@ impl Session {
                         type_name,
                         reference: None,
                         indexed: None,
+                        lazy: false,
                     });
                 }
                 reference = VarRef::Collection(id);
@@ -267,6 +315,7 @@ impl Session {
             type_name,
             reference: Some(reference),
             indexed: None,
+            lazy: false,
         })
     }
 
@@ -295,6 +344,9 @@ impl Session {
         }
         if let Some(evaluate_name) = evaluate_name {
             json["evaluateName"] = json!(evaluate_name);
+        }
+        if described.lazy {
+            json["presentationHint"] = json!({ "lazy": true });
         }
         json
     }
@@ -466,6 +518,15 @@ impl Session {
                     ));
                 }
             }
+            VarRef::Load(id) => {
+                // lazy 变量的值：加载后的对象本身
+                self.load_lazy(&vm, id)?;
+                let object = Value::Object {
+                    tag: tag::OBJECT,
+                    id,
+                };
+                result.push(self.variable_json(&vm, "value", &object, None, None));
+            }
             VarRef::Object(id) | VarRef::Collection(id) => {
                 let class = vm.object_type(id)?;
                 for class in vm.class_chain(class)? {
@@ -545,6 +606,28 @@ impl Session {
             }
         }
         Ok(json!({ "variables": result }))
+    }
+
+    /// 加载 Hibernate 的集合（`forceInitialization()`）或代理（`LazyInitializer.initialize()`）。
+    fn load_lazy(&mut self, vm: &Rc<Vm>, id: u64) -> anyhow::Result<()> {
+        let class = vm.object_type(id)?;
+        let signature = vm.class_signature(class)?;
+        let (object, method) = match hibernate::classify(vm, id, class, &signature)? {
+            Some(Lazy::Collection { initialized: false }) => (id, "forceInitialization"),
+            Some(Lazy::Proxy {
+                initializer,
+                target: None,
+                ..
+            }) => (initializer, "initialize"),
+            _ => return Ok(()),
+        };
+        let frame = self.last_frame(vm).context(trs!(
+            "程序没有停下，不能调用方法",
+            "The program is not stopped; cannot call methods"
+        ))?;
+        let mut cx = Cx::new(vm.clone(), frame, true);
+        self.call_no_arg(&mut cx, object, method, "()V")?;
+        Ok(())
     }
 
     /// 集合的元素：`toArray()`，`Map` 是 `entrySet().toArray()`。在最近停下的线程上调用。
@@ -670,7 +753,7 @@ impl Session {
                 vm.set_frame_value(frame.thread, frame.frame, var.slot, &value)?;
                 (value, var.signature)
             }
-            VarRef::Object(id) | VarRef::Collection(id) => {
+            VarRef::Object(id) | VarRef::Collection(id) | VarRef::Load(id) => {
                 let class = vm.object_type(id)?;
                 let (declaring, field) = find_field(&vm, class, name)?
                     .with_context(|| tr!("找不到字段 `{name}`", "Cannot find field `{name}`"))?;
@@ -844,6 +927,9 @@ impl Session {
         });
         if let Some(indexed) = json.get("indexedVariables") {
             result["indexedVariables"] = indexed.clone();
+        }
+        if let Some(hint) = json.get("presentationHint") {
+            result["presentationHint"] = hint.clone();
         }
         Ok(result)
     }
