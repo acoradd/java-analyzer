@@ -60,9 +60,11 @@ pub(crate) enum VarRef {
     /// `Collection` 或 `Map`：展开时显示元素（`Map` 显示条目），还没调用过 `toArray()`
     Collection(u64),
     /// 展开过的集合：`toArray()`（`Map` 是 `entrySet().toArray()`）得到的数组
+    /// `start`：从这个下标开始显示（元素太多时分段，见 `MAX_ARRAY_ELEMENTS`）
     Elements {
         array: u64,
         entries: bool,
+        start: i64,
     },
     /// `Map` 的一个条目：子节点是 `key` 和 `value`
     Entry {

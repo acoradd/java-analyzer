@@ -33,10 +33,32 @@ const MAP: &str = "Ljava/util/Map;";
 /// Hibernate 的 `PersistentSet.set` 等。集合自己没有 `size` 字段时从这里读大小
 const DELEGATES: &[&str] = &["map", "m", "c", "set", "list", "bag"];
 
+/// 范围视图（`TreeMap.subMap`、`TreeSet.subSet` 等）：包装的是整个集合，大小不一样
+const RANGE_VIEWS: &[&str] = &[
+    "Ljava/util/TreeMap$NavigableSubMap;",
+    "Ljava/util/concurrent/ConcurrentSkipListMap$SubMap;",
+];
+
+/// 只相信 JDK 和 Hibernate 声明的 `size` 和包装字段：应用自己的类可以声明同名字段，意思不一样
+fn trusted(vm: &Vm, class: u64) -> anyhow::Result<bool> {
+    let signature = vm.class_signature(class)?;
+    Ok(signature.starts_with("Ljava/") || signature.starts_with("Lorg/hibernate/"))
+}
+
 /// 不调用方法能读出的集合大小：`size` 字段，或者被包装的集合（最多 `depth` 层）的大小。
+/// 读不出可靠的大小时返回 `None`。
 fn field_size(vm: &Vm, id: u64, depth: u32) -> anyhow::Result<Option<i32>> {
     let class = vm.object_type(id)?;
-    if let Some((_, field)) = find_field(vm, class, "size")? {
+    let signature = vm.class_signature(class)?;
+    for view in RANGE_VIEWS {
+        if is_subtype(vm, class, &signature, view)? {
+            return Ok(None);
+        }
+    }
+    if let Some((owner, field)) = find_field(vm, class, "size")? {
+        if !trusted(vm, owner)? {
+            return Ok(None);
+        }
         if field.signature == "I" && !field.is_static() {
             if let Some(Value::Int(size)) = vm.object_values(id, &[field.id])?.first() {
                 return Ok(Some(*size));
@@ -47,10 +69,10 @@ fn field_size(vm: &Vm, id: u64, depth: u32) -> anyhow::Result<Option<i32>> {
         return Ok(None);
     }
     for name in DELEGATES {
-        let Some((_, field)) = find_field(vm, class, name)? else {
+        let Some((owner, field)) = find_field(vm, class, name)? else {
             continue;
         };
-        if field.is_static() || !field.signature.starts_with('L') {
+        if field.is_static() || !field.signature.starts_with('L') || !trusted(vm, owner)? {
             continue;
         }
         let inner = vm.object_values(id, &[field.id])?;
@@ -476,14 +498,45 @@ impl Session {
                     result.push(self.variable_json(&vm, &name, &value, Some(&element), None));
                 }
             }
-            VarRef::Elements { array, entries } => {
-                for (index, value) in array_slice(&vm, array, args)? {
+            VarRef::Elements {
+                array,
+                entries,
+                start,
+            } => {
+                // 客户端不分页时一次显示 MAX_ARRAY_ELEMENTS 个，剩下的放进最后一行，展开再显示
+                let paged = args
+                    .get("count")
+                    .and_then(Json::as_i64)
+                    .is_some_and(|count| count > 0);
+                let window = match paged {
+                    true => args.clone(),
+                    false => json!({ "start": start }),
+                };
+                for (index, value) in array_slice(&vm, array, &window)? {
                     let name = format!("[{index}]");
                     let json = match value.object_id() {
                         Some(entry) if entries => self.entry_json(&vm, &name, entry)?,
                         _ => self.variable_json(&vm, &name, &value, Some(OBJECT), None),
                     };
                     result.push(json);
+                }
+                let len = vm.array_length(array)? as i64;
+                let next = start + MAX_ARRAY_ELEMENTS;
+                if !paged && next < len {
+                    let handle = self.new_handle();
+                    self.vars.insert(
+                        handle,
+                        VarRef::Elements {
+                            array,
+                            entries,
+                            start: next,
+                        },
+                    );
+                    result.push(json!({
+                        "name": format!("[{next}…{}]", len - 1),
+                        "value": tr!("还有 {} 个元素", "{} more elements", len - next),
+                        "variablesReference": handle,
+                    }));
                 }
             }
             VarRef::Entry { key, value } => {
@@ -514,7 +567,11 @@ impl Session {
             .call_no_arg(&mut cx, source, "toArray", "()[Ljava/lang/Object;")?
             .object_id()
             .context(trs!("toArray() 返回了 null", "toArray() returned null"))?;
-        Ok(VarRef::Elements { array, entries })
+        Ok(VarRef::Elements {
+            array,
+            entries,
+            start: 0,
+        })
     }
 
     /// `Map` 的条目，像调试器写 `Map.Entry` 那样显示：`HashMap$Node@12 "k":42`。

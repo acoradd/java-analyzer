@@ -512,6 +512,8 @@ public class Coll {
         @Override public Object[] toArray() { throw new IllegalStateException("not loaded"); }
     }
 
+    static class Shadow extends ArrayList<String> { int size = 0; }
+
     public static void main(String[] args) {
         List<String> list = new ArrayList<>(Arrays.asList("a", "b", "c"));
         Set<Same> set = new LinkedHashSet<>();
@@ -522,6 +524,12 @@ public class Coll {
         List<String> readOnly = Collections.unmodifiableList(list);
         List<String> empty = new ArrayList<>();
         Collection<String> broken = new Broken();
+        NavigableMap<Integer, String> numbers = new TreeMap<>();
+        for (int i = 1; i <= 3; i++) numbers.put(i, "n" + i);
+        Map<Integer, String> range = numbers.subMap(2, true, 3, false);
+        Set<Integer> rangeSet = new TreeSet<>(numbers.keySet()).subSet(2, 3);
+        Shadow shadow = new Shadow(); shadow.add("x");
+        List<Integer> big = new ArrayList<>(); for (int i = 0; i < 2500; i++) big.add(i);
         System.out.println("stop " + set.size());
     }
 }
@@ -563,12 +571,12 @@ fn collections_expand_to_their_elements() {
     client.wait_event("initialized");
     client.request(
         "setBreakpoints",
-        json!({"source": {"path": source}, "breakpoints": [{"line": 28}]}),
+        json!({"source": {"path": source}, "breakpoints": [{"line": 36}]}),
     );
     client.request("configurationDone", json!({}));
     let thread = client.wait_stopped("breakpoint");
     let (frame, _, line, _) = client.top_frame(thread);
-    assert_eq!(line, 28);
+    assert_eq!(line, 36);
     let locals = client.locals(frame);
 
     let list = value_of(&locals, "list").clone();
@@ -627,6 +635,45 @@ fn collections_expand_to_their_elements() {
         rows[0].1.contains("IllegalStateException") && rows[0].1.contains("not loaded"),
         "{rows:?}"
     );
+
+    // 范围视图的大小不是被包装的整个集合的大小：不显示，展开照常
+    let range = value_of(&locals, "range").clone();
+    assert_eq!(after_id(&range.1, "TreeMap$AscendingSubMap"), "");
+    assert_eq!(client.variables(range.2).len(), 1);
+    let range_set = value_of(&locals, "rangeSet").clone();
+    assert_eq!(after_id(&range_set.1, "TreeSet"), "");
+    assert_eq!(client.variables(range_set.2).len(), 1);
+
+    // 应用的类自己声明的 size 字段不可靠：不显示大小，也不当成空集合
+    let shadow = value_of(&locals, "shadow").clone();
+    assert_eq!(after_id(&shadow.1, "Coll$Shadow"), "");
+    assert_eq!(client.variables(shadow.2).len(), 1);
+
+    // 元素太多：一次显示 1000 个，剩下的放进最后一行
+    let big = value_of(&locals, "big").clone();
+    assert_eq!(after_id(&big.1, "ArrayList"), "size=2500");
+    let rows = client.variables(big.2);
+    assert_eq!(rows.len(), 1001);
+    assert_eq!(rows[999].1, "999");
+    assert_eq!(
+        (rows[1000].0.as_str(), rows[1000].1.as_str()),
+        ("[1000…2499]", "1500 more elements")
+    );
+    let rows = client.variables(rows[1000].2);
+    assert_eq!(rows.len(), 1001);
+    assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), ("[1000]", "1000"));
+    assert_eq!(rows[1000].0, "[2000…2499]");
+    let rows = client.variables(rows[1000].2);
+    assert_eq!(rows.len(), 500);
+    assert_eq!(rows[499].0, "[2499]");
+    // 客户端自己分页时照它要的给
+    let page = client.request(
+        "variables",
+        json!({"variablesReference": big.2, "start": 2490, "count": 20}),
+    );
+    let page = page["variables"].as_array().unwrap();
+    assert_eq!(page.len(), 10);
+    assert_eq!(page[0]["name"], json!("[2490]"));
 
     // 再展开一次用缓存的数组，结果不变
     assert_eq!(client.variables(list.2).len(), 3);
