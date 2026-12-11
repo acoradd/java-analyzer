@@ -1099,8 +1099,9 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     }
 }
 
-/// Lombok 的 javac7 onX 写法：构造器注解的 `onConstructor`，Getter/Setter/With/Wither/WithBy
-/// 的 `onMethod`，以及 Setter/With/Wither/EqualsAndHashCode 的 `onParam`。
+/// Lombok 的 javac7/8 onX 写法：构造器注解的 `onConstructor`/`onConstructor_`，
+/// Getter/Setter/With/Wither/WithBy 的 `onMethod`/`onMethod_`，以及
+/// Setter/With/Wither/EqualsAndHashCode 的 `onParam`/`onParam_`。
 /// Lombok 在 javac 解析注解类型前移除 `@__` 包装，因此 `__` 无需解析。
 fn is_lombok_onx_placeholder(db: &dyn Db, scope: &hir::TypeScope, node: &SyntaxNode) -> bool {
     let Some(arg) = node.parent().and_then(ast::AnnotationArg::cast) else {
@@ -1124,20 +1125,7 @@ fn is_lombok_onx_placeholder(db: &dyn Db, scope: &hir::TypeScope, node: &SyntaxN
     else {
         return false;
     };
-    matches!(
-        (class.binary_name(db).as_str(), key.text().as_str()),
-        (
-            "lombok/RequiredArgsConstructor"
-                | "lombok/AllArgsConstructor"
-                | "lombok/NoArgsConstructor",
-            "onConstructor"
-        ) | ("lombok/Getter" | "lombok/experimental/WithBy", "onMethod")
-            | (
-                "lombok/Setter" | "lombok/With" | "lombok/experimental/Wither",
-                "onMethod" | "onParam"
-            )
-            | ("lombok/EqualsAndHashCode", "onParam")
-    )
+    hir::lombok_onx_element(&class.binary_name(db), key.text().as_str()).is_some()
 }
 
 /// 节点在没有登记成类的匿名类（菱形 `new T<>() { ... }`、`outer.new Inner() { ... }`）
@@ -5367,6 +5355,71 @@ class C {}
 "#,
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn lombok_onx_underscore_annotations_are_accepted() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {
+    AnyAnnotation[] onConstructor() default {};
+    @interface AnyAnnotation {}
+}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {
+    AnyAnnotation[] onMethod() default {};
+    @interface AnyAnnotation {}
+}
+//- /lombok/Setter.java
+package lombok;
+public @interface Setter {
+    AnyAnnotation[] onMethod() default {};
+    AnyAnnotation[] onParam() default {};
+    @interface AnyAnnotation {}
+}
+//- /app/Main.java
+package app;
+import lombok.*;
+
+@interface Lazy {}
+@interface Inject {}
+
+@RequiredArgsConstructor(onConstructor_ = @Lazy)
+class ValidSingle {
+    @Getter(onMethod_ = {@Lazy, @Deprecated})
+    @Setter(onMethod_ = @Inject, onParam_ = @Lazy)
+    private String field;
+
+    @RequiredArgsConstructor(onConstructor = @__(@Lazy))
+    static class ValidJava7 {}
+}
+
+@RequiredArgsConstructor(onConstructor_ = "bad")
+class InvalidString {}
+
+@RequiredArgsConstructor(onConstructor = @Lazy)
+class MissingUnderscore {}
+
+@RequiredArgsConstructor(onMethod_ = @Lazy)
+class WrongElement {}
+
+@RequiredArgsConstructor(onConstructor = @__(@Lazy), onConstructor_ = @Lazy)
+class DuplicateOnx {}
+"#,
+        );
+        let invalid: Vec<&str> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            invalid,
+            ["\"bad\"", "@Lazy", "onMethod_", "onConstructor_"],
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -15242,5 +15295,111 @@ public enum OrderStatus {
 "#,
         );
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn method_ref_overload_selects_compatible_varargs_over_incompatible_fixed() {
+        let diags = check(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /app/Main.java
+package app;
+import java.util.List;
+import java.util.function.Function;
+import java.util.function.Predicate;
+
+interface Col<T, R> extends Function<T, R> {}
+class FieldMeta {}
+class Query<T> {
+    Query<T> select(Predicate<FieldMeta> p) { return this; }
+    Query<T> select(List<Col<T, ?>> cols) { return this; }
+    Query<T> select(Col<T, ?>... cols) { return this; }
+}
+@lombok.Data
+class Entity {
+    private String code;
+    private boolean flag;
+}
+class Main {
+    void m(Query<Entity> q) {
+        q.select(Entity::getCode);
+        q.select(Entity::isFlag);
+        q.select(Entity::getCode, Entity::isFlag);
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+
+        // 真正不匹配的签名依然报错
+        let bad = check(
+            r#"
+import java.util.function.Predicate;
+class FieldMeta {}
+class Query<T> {
+    Query<T> select(Predicate<FieldMeta> p) { return this; }
+}
+class Entity { String getCode() { return ""; } }
+class Main {
+    void m(Query<Entity> q) { q.select(Entity::getCode); }
+}
+"#,
+        );
+        assert_eq!(
+            bad,
+            [(DiagnosticCode::TypeMismatch, "Entity::getCode".to_owned())],
+            "{bad:?}"
+        );
+    }
+
+    #[test]
+    fn nested_grouping_by_mapping_retargets_overloaded_method_ref() {
+        let diags = check(&format!(
+            r#"
+{INFERENCE_STUBS}
+class Collectors2 {{
+    static <T, U, A, R> Collector<T, ?, R> mapping(
+            Function<? super T, ? extends U> mapper,
+            Collector<? super U, A, R> downstream) {{ return null; }}
+}}
+class PoA {{ String key() {{ return ""; }} }}
+class PoB {{ String key() {{ return ""; }} }}
+class BoOther {{}}
+class BoA {{}}
+class BoB {{}}
+class PoOther {{}}
+class Conv {{
+    static final Conv INSTANCE = new Conv();
+    BoOther toBO(PoOther po) {{ return null; }}
+    BoA toBO(PoA po) {{ return null; }}
+    BoB toBO(PoB po) {{ return null; }}
+}}
+class Main {{
+    void m(Flow<PoA> fa, Flow<PoB> fb) {{
+        Map<String, List<BoA>> a = fa.collect(Collectors.groupingBy(
+                PoA::key,
+                Collectors2.mapping(Conv.INSTANCE::toBO, Collectors.toList())
+        ));
+        Map<String, List<BoB>> b = fb.collect(Collectors.groupingBy(
+                PoB::key,
+                Collectors2.mapping(Conv.INSTANCE::toBO, Collectors.toList())
+        ));
+        Map<String, List<BoOther>> bad = fa.collect(Collectors.groupingBy(
+                PoA::key,
+                Collectors2.mapping(Conv.INSTANCE::toBO, Collectors.toList())
+        ));
+        System.out.println("" + a + b + bad);
+    }}
+}}
+"#
+        ));
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches.len(), 1, "{diags:?}");
     }
 }
