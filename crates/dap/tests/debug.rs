@@ -495,6 +495,171 @@ fn launch_breakpoints_stepping_variables_and_exceptions() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const COLLECTIONS_JAVA: &str = r#"package demo;
+
+import java.util.*;
+
+public class Coll {
+    static class Same {
+        final String name;
+        Same(String name) { this.name = name; }
+        @Override public int hashCode() { return 0; }
+    }
+
+    static class Broken extends AbstractCollection<String> {
+        @Override public Iterator<String> iterator() { throw new IllegalStateException("not loaded"); }
+        @Override public int size() { return 1; }
+        @Override public Object[] toArray() { throw new IllegalStateException("not loaded"); }
+    }
+
+    public static void main(String[] args) {
+        List<String> list = new ArrayList<>(Arrays.asList("a", "b", "c"));
+        Set<Same> set = new LinkedHashSet<>();
+        for (int i = 0; i < 12; i++) set.add(new Same("s" + i));
+        Map<String, Integer> map = new HashMap<>();
+        map.put("k", 42);
+        Map<String, Integer> sorted = new TreeMap<>(map);
+        List<String> readOnly = Collections.unmodifiableList(list);
+        List<String> empty = new ArrayList<>();
+        Collection<String> broken = new Broken();
+        System.out.println("stop " + set.size());
+    }
+}
+"#;
+
+/// 匹配 `类型@ID 其余`，返回其余部分。
+fn after_id<'a>(value: &'a str, simple: &str) -> &'a str {
+    let rest = value
+        .strip_prefix(simple)
+        .and_then(|rest| rest.strip_prefix('@'))
+        .unwrap_or_else(|| panic!("{value} 不是 {simple}@ID"));
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    assert!(digits > 0, "{value}");
+    rest[digits..].trim_start()
+}
+
+/// 集合和 Map 按元素展开（`toArray()`、`entrySet()`），摘要带大小；悬停不调用方法，按字段展开。
+#[test]
+fn collections_expand_to_their_elements() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("collections");
+    let source = dir.join("src/demo/Coll.java");
+    write(&source, COLLECTIONS_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Coll",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": 28}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, line, _) = client.top_frame(thread);
+    assert_eq!(line, 28);
+    let locals = client.locals(frame);
+
+    let list = value_of(&locals, "list").clone();
+    assert_eq!(after_id(&list.1, "ArrayList"), "size=3");
+    let elements = client.variables(list.2);
+    let shown: Vec<(&str, &str)> = elements
+        .iter()
+        .map(|(n, v, _)| (n.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [("[0]", "\"a\""), ("[1]", "\"b\""), ("[2]", "\"c\"")]
+    );
+
+    // HashSet 没有 size 字段：大小从包装的 map 读；所有元素同一个哈希也一个不少
+    let set = value_of(&locals, "set").clone();
+    assert_eq!(after_id(&set.1, "LinkedHashSet"), "size=12");
+    let elements = client.variables(set.2);
+    assert_eq!(elements.len(), 12, "{elements:?}");
+    assert_eq!(elements[0].0, "[0]");
+    after_id(&elements[0].1, "Coll$Same");
+    let first = client.variables(elements[0].2);
+    assert_eq!(value_of(&first, "name").1, "\"s0\"");
+
+    let map = value_of(&locals, "map").clone();
+    assert_eq!(after_id(&map.1, "HashMap"), "size=1");
+    let entries = client.variables(map.2);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(after_id(&entries[0].1, "HashMap$Node"), "\"k\":42");
+    let entry = client.variables(entries[0].2);
+    assert_eq!(value_of(&entry, "key").1, "\"k\"");
+    assert_eq!(value_of(&entry, "value").1, "42");
+
+    let sorted = value_of(&locals, "sorted").clone();
+    assert_eq!(after_id(&sorted.1, "TreeMap"), "size=1");
+    let entries = client.variables(sorted.2);
+    assert_eq!(after_id(&entries[0].1, "TreeMap$Entry"), "\"k\":42");
+
+    // 包装别的集合：大小从被包装的集合读
+    let read_only = value_of(&locals, "readOnly").clone();
+    assert_eq!(
+        after_id(&read_only.1, "Collections$UnmodifiableRandomAccessList"),
+        "size=3"
+    );
+    assert_eq!(client.variables(read_only.2).len(), 3);
+
+    let empty = value_of(&locals, "empty").clone();
+    assert_eq!(after_id(&empty.1, "ArrayList"), "size=0");
+    assert_eq!(empty.2, 0, "空集合不能展开");
+
+    // toArray() 抛出异常：显示原因，再显示字段
+    let broken = value_of(&locals, "broken").clone();
+    let rows = client.variables(broken.2);
+    assert_eq!(rows[0].0, "<elements>", "{rows:?}");
+    assert!(
+        rows[0].1.contains("IllegalStateException") && rows[0].1.contains("not loaded"),
+        "{rows:?}"
+    );
+
+    // 再展开一次用缓存的数组，结果不变
+    assert_eq!(client.variables(list.2).len(), 3);
+
+    // 求值结果也按元素展开；悬停不调用方法，按字段展开
+    let watch = client.request(
+        "evaluate",
+        json!({"expression": "list", "frameId": frame, "context": "watch"}),
+    );
+    let names: Vec<String> = client
+        .variables(watch["variablesReference"].as_i64().unwrap())
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .collect();
+    assert_eq!(names, ["[0]", "[1]", "[2]"]);
+    let hover = client.request(
+        "evaluate",
+        json!({"expression": "list", "frameId": frame, "context": "hover"}),
+    );
+    assert_eq!(
+        after_id(hover["result"].as_str().unwrap(), "ArrayList"),
+        "size=3"
+    );
+    let fields = client.variables(hover["variablesReference"].as_i64().unwrap());
+    value_of(&fields, "elementData");
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("stop 12"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const EVAL_JAVA: &str = r#"package demo;
 
 import java.util.ArrayList;
