@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::Read,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     thread::JoinHandle,
 };
@@ -256,11 +256,15 @@ enum ArchiveIndex {
 fn build_index(archives: &[PathBuf]) -> Index {
     let mut index: HashMap<String, (usize, String)> = HashMap::new();
     for (i, path) in archives.iter().enumerate() {
-        let Ok(file) = File::open(path) else { continue };
-        let Ok(zip) = zip::ZipArchive::new(file) else {
-            continue;
+        let names = match entry_names(path) {
+            Ok(names) => names,
+            // 读不懂的目录结构交给 zip 库
+            Err(_) => match File::open(path).map(zip::ZipArchive::new) {
+                Ok(Ok(zip)) => zip.file_names().map(str::to_owned).collect(),
+                _ => continue,
+            },
         };
-        for name in zip.file_names() {
+        for name in &names {
             if !name.ends_with(".java") {
                 continue;
             }
@@ -278,6 +282,73 @@ fn build_index(archives: &[PathBuf]) -> Index {
         }
     }
     index
+}
+
+/// 源码包里所有条目的名字：只读文件末尾的中央目录，一次读进内存再解析。
+/// `zip::ZipArchive::new` 每个条目要好几次小的读和 seek：几百个源码包、十几万个条目就是
+/// 几十万次系统调用，Windows 上（加上杀毒软件的过滤）要好几秒。
+fn entry_names(path: &Path) -> io::Result<Vec<String>> {
+    fn u16_at(b: &[u8], at: usize) -> u64 {
+        u16::from_le_bytes([b[at], b[at + 1]]) as u64
+    }
+    fn u32_at(b: &[u8], at: usize) -> u64 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as u64
+    }
+    fn u64_at(b: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "no zip central directory");
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    // 目录结束记录 22 字节，加最长 65535 字节的注释，前面可能还有 20 字节的 zip64 定位记录
+    let tail_len = len.min(22 + 65535 + 20);
+    let tail_start = len - tail_len;
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0; tail_len as usize];
+    file.read_exact(&mut tail)?;
+    let eocd = (0..tail.len().saturating_sub(21))
+        .rev()
+        .find(|&i| tail[i..i + 4] == *b"PK\x05\x06")
+        .ok_or_else(invalid)?;
+    let mut size = u32_at(&tail, eocd + 12);
+    // 中央目录紧挨在目录结束记录（zip64 时是 zip64 目录结束记录）前面；按这个位置找，
+    // 前面拼了别的数据的包也能读
+    let mut end = tail_start + eocd as u64;
+    if size == 0xFFFF_FFFF
+        || u32_at(&tail, eocd + 16) == 0xFFFF_FFFF
+        || u16_at(&tail, eocd + 10) == 0xFFFF
+    {
+        let locator = eocd.checked_sub(20).ok_or_else(invalid)?;
+        if tail[locator..locator + 4] != *b"PK\x06\x07" {
+            return Err(invalid());
+        }
+        let record = u64_at(&tail, locator + 8);
+        file.seek(SeekFrom::Start(record))?;
+        let mut zip64 = [0; 56];
+        file.read_exact(&mut zip64)?;
+        if zip64[..4] != *b"PK\x06\x06" {
+            return Err(invalid());
+        }
+        size = u64_at(&zip64, 40);
+        end = record;
+    }
+    let start = end.checked_sub(size).ok_or_else(invalid)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut directory = vec![0; size as usize];
+    file.read_exact(&mut directory)?;
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at + 46 <= directory.len() && directory[at..at + 4] == *b"PK\x01\x02" {
+        let name_len = u16_at(&directory, at + 28) as usize;
+        let extra_len = u16_at(&directory, at + 30) as usize;
+        let comment_len = u16_at(&directory, at + 32) as usize;
+        let name = directory
+            .get(at + 46..at + 46 + name_len)
+            .ok_or_else(invalid)?;
+        names.push(String::from_utf8_lossy(name).into_owned());
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -354,6 +425,37 @@ mod tests {
         );
         assert_eq!(locator.read_reference(1).unwrap(), "package demo;");
         assert_eq!(locator.find("demo/Missing.java"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reads_entry_names_from_the_central_directory() {
+        let dir = std::env::temp_dir().join(format!("dap-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, count: usize| {
+            let path = dir.join(name);
+            let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+            zip.set_comment("a comment after the directory");
+            for i in 0..count {
+                zip.start_file(
+                    format!("demo/C{i}.java"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+        let small = write("small.jar", 3);
+        assert_eq!(
+            entry_names(&small).unwrap(),
+            ["demo/C0.java", "demo/C1.java", "demo/C2.java"]
+        );
+        // 超过 65535 个条目要用 zip64 的目录结束记录
+        let large = write("large.jar", 70_000);
+        let names = entry_names(&large).unwrap();
+        assert_eq!(names.len(), 70_000);
+        assert_eq!(names[69_999], "demo/C69999.java");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
