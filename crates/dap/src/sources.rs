@@ -7,6 +7,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
+    thread::JoinHandle,
 };
 
 use base_db::tr;
@@ -134,8 +135,10 @@ pub enum FoundSource {
 pub struct SourceLocator {
     roots: Vec<PathBuf>,
     archives: Vec<PathBuf>,
-    /// 源码包的索引：相对路径 → (源码包下标, 条目名)，第一次用到时才建
-    index: Option<HashMap<String, (usize, String)>>,
+    /// 源码包的索引：相对路径 → (源码包下标, 条目名)。
+    /// 创建时就在后台线程里建：几百个 `-sources.jar` 加上 `src.zip` 要建好几秒（Windows 上更慢），
+    /// 等到第一次停下、显示调用栈时才建，会卡住整个调试会话（继续执行也要等它建完）
+    index: Option<ArchiveIndex>,
     /// 已分配的 `sourceReference`：下标 + 1 就是引用号
     references: Vec<(usize, String)>,
     cache: HashMap<String, Option<FoundSource>>,
@@ -155,9 +158,21 @@ impl SourceLocator {
                 unique_archives.push(archive);
             }
         }
+        // 开不了线程就留到第一次用到时再建
+        let index = (!unique_archives.is_empty())
+            .then(|| {
+                let archives = unique_archives.clone();
+                std::thread::Builder::new()
+                    .name("source-archive-index".to_owned())
+                    .spawn(move || build_index(&archives))
+                    .ok()
+            })
+            .flatten()
+            .map(ArchiveIndex::Building);
         SourceLocator {
             roots: unique_roots,
             archives: unique_archives,
+            index,
             ..SourceLocator::default()
         }
     }
@@ -183,9 +198,14 @@ impl SourceLocator {
         if self.archives.is_empty() {
             return None;
         }
-        let archives = &self.archives;
-        let index = self.index.get_or_insert_with(|| build_index(archives));
-        let (archive, entry) = index.get(relative)?.clone();
+        let index = match self.index.take() {
+            Some(ArchiveIndex::Ready(index)) => index,
+            Some(ArchiveIndex::Building(handle)) => handle.join().unwrap_or_default(),
+            None => build_index(&self.archives),
+        };
+        let found = index.get(relative).cloned();
+        self.index = Some(ArchiveIndex::Ready(index));
+        let (archive, entry) = found?;
         let reference = match self
             .references
             .iter()
@@ -226,7 +246,14 @@ impl SourceLocator {
     }
 }
 
-fn build_index(archives: &[PathBuf]) -> HashMap<String, (usize, String)> {
+type Index = HashMap<String, (usize, String)>;
+
+enum ArchiveIndex {
+    Building(JoinHandle<Index>),
+    Ready(Index),
+}
+
+fn build_index(archives: &[PathBuf]) -> Index {
     let mut index: HashMap<String, (usize, String)> = HashMap::new();
     for (i, path) in archives.iter().enumerate() {
         let Ok(file) = File::open(path) else { continue };
@@ -300,6 +327,32 @@ mod tests {
             locator.find("demo/Main.java"),
             Some(FoundSource::File(dir.join("demo/Main.java")))
         );
+        assert_eq!(locator.find("demo/Missing.java"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn indexes_archives_before_the_first_lookup() {
+        let dir = std::env::temp_dir().join(format!("dap-archives-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("lib-sources.jar");
+        let mut zip = zip::ZipWriter::new(File::create(&jar).unwrap());
+        zip.start_file("demo/Lib.java", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, b"package demo;").unwrap();
+        zip.finish().unwrap();
+
+        let mut locator = SourceLocator::new(Vec::new(), vec![jar.clone()]);
+        // 第一次停下之前就开始建，不等到显示调用栈的时候
+        assert!(matches!(locator.index, Some(ArchiveIndex::Building(_))));
+        assert_eq!(
+            locator.find("demo/Lib.java"),
+            Some(FoundSource::Archive {
+                reference: 1,
+                name: "Lib.java".to_owned()
+            })
+        );
+        assert_eq!(locator.read_reference(1).unwrap(), "package demo;");
         assert_eq!(locator.find("demo/Missing.java"), None);
         std::fs::remove_dir_all(&dir).ok();
     }
