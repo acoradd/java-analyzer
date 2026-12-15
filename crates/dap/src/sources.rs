@@ -79,6 +79,15 @@ impl SourceClasses {
         }
     }
 
+    /// 文件在源码根下的相对路径（包目录 + 文件名）。
+    pub fn relative_path(&self) -> String {
+        if self.package.is_empty() {
+            self.file_name.clone()
+        } else {
+            format!("{}/{}", self.package.replace('.', "/"), self.file_name)
+        }
+    }
+
     /// `ClassPrepare` 事件用的类名模式（只支持开头或结尾的 `*`）。
     pub fn class_patterns(&self) -> Vec<String> {
         self.types
@@ -135,6 +144,8 @@ pub enum FoundSource {
 pub struct SourceLocator {
     roots: Vec<PathBuf>,
     archives: Vec<PathBuf>,
+    /// 已知源文件（例如在源码根之外设置断点的文件）：相对路径 → 磁盘路径
+    known: HashMap<String, PathBuf>,
     /// 源码包的索引：相对路径 → (源码包下标, 条目名)。
     /// 创建时就在后台线程里建：几百个 `-sources.jar` 加上 `src.zip` 要建好几秒（Windows 上更慢），
     /// 等到第一次停下、显示调用栈时才建，会卡住整个调试会话（继续执行也要等它建完）
@@ -177,6 +188,12 @@ impl SourceLocator {
         }
     }
 
+    /// 记下一个已知源文件（比如源码根之外的断点文件）：源码根里找不到时返回它。
+    pub fn add_file(&mut self, relative: &str, path: PathBuf) {
+        self.cache.remove(relative);
+        self.known.insert(relative.to_owned(), path);
+    }
+
     pub fn find(&mut self, relative: &str) -> Option<FoundSource> {
         if let Some(found) = self.cache.get(relative) {
             return found.clone();
@@ -189,6 +206,13 @@ impl SourceLocator {
             .map(|root| root.join(relative).components().collect::<PathBuf>())
             .find(|path| path.is_file())
             .map(FoundSource::File)
+            .or_else(|| {
+                self.known
+                    .get(relative)
+                    .filter(|path| path.is_file())
+                    .cloned()
+                    .map(FoundSource::File)
+            })
             .or_else(|| self.find_in_archives(relative));
         self.cache.insert(relative.to_owned(), found.clone());
         found
@@ -399,6 +423,27 @@ mod tests {
             Some(FoundSource::File(dir.join("demo/Main.java")))
         );
         assert_eq!(locator.find("demo/Missing.java"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn known_file_outside_roots_is_found() {
+        let dir = std::env::temp_dir().join(format!("dap-known-{}", std::process::id()));
+        let outside = dir.join("external/com/example/OrderBook.java");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, "package com.example; class OrderBook {}").unwrap();
+        let classes = SourceClasses::parse(
+            "package com.example;\nclass OrderBook {}\n",
+            "OrderBook.java",
+        );
+        assert_eq!(classes.relative_path(), "com/example/OrderBook.java");
+        let mut locator = SourceLocator::new(vec![dir.join("src")], Vec::new());
+        assert_eq!(locator.find("com/example/OrderBook.java"), None);
+        locator.add_file(&classes.relative_path(), outside.clone());
+        assert_eq!(
+            locator.find("com/example/OrderBook.java"),
+            Some(FoundSource::File(outside))
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
